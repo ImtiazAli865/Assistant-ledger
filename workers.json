@@ -1,0 +1,5 @@
+[
+    { "date": "2026-08-01", "name": "Rashid", "item": "Bed Sheet", "pieces": 50, "rate": 40, "sellingRate": 55 },
+    { "date": "2026-08-03", "name": "Akbar", "item": "Pillow Cover", "pieces": 120, "rate": 12, "sellingRate": 18 },
+    { "date": "2026-08-05", "name": "Rashid", "item": "Comforter", "pieces": 20, "rate": 150, "sellingRate": 200 }
+  ]
