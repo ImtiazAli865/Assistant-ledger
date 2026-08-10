@@ -96,7 +96,46 @@ server.tool(
   }
 );
 
-// 5. Server ko chalao
+// 5. TOOL #4: Nayi entry add karo
+server.tool(
+  "add_payment",
+  "Ek naya worker entry (item, pieces, rate) Firestore mein add karo",
+  {
+    name: z.string().describe("Worker ka naam, jaise Sohail"),
+    item: z.string().describe("Item ka naam, jaise '4 pack'"),
+    pieces: z.number().describe("Kitne pieces bane"),
+    rate: z.number().describe("Per piece rate"),
+    date: z
+      .string()
+      .optional()
+      .describe("Entry ki date YYYY-MM-DD format mein, na do to aaj ki date lag jayegi"),
+  },
+  async ({ name, item, pieces, rate, date }) => {
+    const userRef = await getUserRef();
+    const finalDate = date || new Date().toISOString().slice(0, 10);
+    const total = pieces * rate;
+    const entry = {
+      worker: name,
+      item,
+      pieces,
+      rate,
+      total,
+      date: finalDate,
+      createdAt: Date.now(),
+    };
+    const docRef = await userRef.collection("entries").add(entry);
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Nayi entry add ho gayi: ${name} - ${item}, ${pieces} pieces x Rs.${rate} = Rs.${total} (date: ${finalDate}, doc id: ${docRef.id})`,
+        },
+      ],
+    };
+  }
+);
+
+// 6. Server ko chalao
 const transport = new StdioServerTransport();
 await server.connect(transport);
 console.error("Ledger MCP server chal raha hai...");
