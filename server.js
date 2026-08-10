@@ -2,9 +2,42 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { readFileSync } from "fs";
+import { initializeApp, cert } from "firebase-admin/app";
+import { getFirestore } from "firebase-admin/firestore";
 
-// Data load karo
-const loadData = () => JSON.parse(readFileSync(new URL("./workers.json", import.meta.url), "utf8"));
+// Firebase Admin connect karo my-ledger.json service account se
+const serviceAccount = JSON.parse(
+  readFileSync(new URL("./my-ledger.json", import.meta.url), "utf8")
+);
+initializeApp({ credential: cert(serviceAccount) });
+const db = getFirestore();
+
+// workerLedger collection ke andar ek hi user doc hai (uid dynamic ho sakta hai),
+// isliye pehla doc dhoond kar cache kar lete hain
+let cachedUserRef = null;
+async function getUserRef() {
+  if (cachedUserRef) return cachedUserRef;
+  const docs = await db.collection("workerLedger").listDocuments();
+  if (docs.length === 0) {
+    throw new Error("workerLedger collection mein koi user data nahi mila.");
+  }
+  cachedUserRef = docs[0];
+  return cachedUserRef;
+}
+
+// Sab worker entries Firestore se load karo
+async function loadEntries() {
+  const userRef = await getUserRef();
+  const snap = await userRef.collection("entries").get();
+  return snap.docs.map((d) => d.data());
+}
+
+// Item-wise rates (workerRate, profitRate) settings se load karo
+async function loadItemRates() {
+  const userRef = await getUserRef();
+  const doc = await userRef.collection("settings").doc("items").get();
+  return doc.exists ? doc.data().rates || {} : {};
+}
 
 // 1. Server banao - naam aur version do
 const server = new McpServer({
@@ -18,9 +51,9 @@ server.tool(
   "MA Textile ke sab workers aur unki entries ki list do",
   {},
   async () => {
-    const data = loadData();
+    const entries = await loadEntries();
     return {
-      content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+      content: [{ type: "text", text: JSON.stringify(entries, null, 2) }],
     };
   }
 );
@@ -29,16 +62,16 @@ server.tool(
 server.tool(
   "total_payment",
   "Ek worker ka total payment nikalo (pieces x rate ka sum)",
-  { name: z.string().describe("Worker ka naam, jaise Rashid") },
+  { name: z.string().describe("Worker ka naam, jaise Sohail") },
   async ({ name }) => {
-    const data = loadData();
-    const entries = data.filter(
-      (e) => e.name.toLowerCase() === name.toLowerCase()
+    const allEntries = await loadEntries();
+    const entries = allEntries.filter(
+      (e) => (e.worker || "").toLowerCase() === name.toLowerCase()
     );
     if (entries.length === 0) {
       return { content: [{ type: "text", text: `${name} ki koi entry nahi mili.` }] };
     }
-    const total = entries.reduce((sum, e) => sum + e.pieces * e.rate, 0);
+    const total = entries.reduce((sum, e) => sum + (e.total ?? e.pieces * e.rate), 0);
     return {
       content: [{ type: "text", text: `${name} ka total payment: Rs. ${total} (${entries.length} entries)` }],
     };
@@ -48,14 +81,16 @@ server.tool(
 // 4. TOOL #3: Profit report
 server.tool(
   "profit_report",
-  "Sab items ka profit report do: (sellingRate - rate) x pieces",
+  "Sab items ka profit report do: item ki profitRate x pieces (settings se)",
   {},
   async () => {
-    const data = loadData();
-    const lines = data.map(
-      (e) => `${e.item} (${e.name}): (${e.sellingRate} - ${e.rate}) x ${e.pieces} = Rs. ${(e.sellingRate - e.rate) * e.pieces}`
+    const entries = await loadEntries();
+    const rates = await loadItemRates();
+    const profitOf = (e) => (rates[e.item]?.profitRate ?? 0) * e.pieces;
+    const lines = entries.map(
+      (e) => `${e.item} (${e.worker}): ${rates[e.item]?.profitRate ?? 0} x ${e.pieces} = Rs. ${profitOf(e)}`
     );
-    const totalProfit = data.reduce((s, e) => s + (e.sellingRate - e.rate) * e.pieces, 0);
+    const totalProfit = entries.reduce((s, e) => s + profitOf(e), 0);
     lines.push(`\nTOTAL PROFIT: Rs. ${totalProfit}`);
     return { content: [{ type: "text", text: lines.join("\n") }] };
   }
