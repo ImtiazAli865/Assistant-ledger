@@ -1,2 +1,4 @@
 node_modules/
 my-ledger.json
+.env
+logs/
