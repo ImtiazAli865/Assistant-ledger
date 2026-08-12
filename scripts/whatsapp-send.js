@@ -3,8 +3,9 @@ import { readFileSync, existsSync, mkdirSync, createWriteStream } from "fs";
 import { initializeApp, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import PDFDocument from "pdfkit";
-import pkg from "whatsapp-web.js";
-const { Client, LocalAuth, MessageMedia } = pkg;
+import makeWASocket, { useMultiFileAuthState, DisconnectReason } from "@whiskeysockets/baileys";
+import qrcode from "qrcode-terminal";
+import pino from "pino";
 
 const TARGET_NUMBER = process.env.WHATSAPP_TARGET || ""; // e.g. "923001234567"
 if (!TARGET_NUMBER) {
@@ -92,40 +93,73 @@ async function main() {
   await buildPdf(entries, pdfPath);
   console.log(`PDF ban gaya: ${pdfPath.pathname.slice(1)}`);
 
-  const client = new Client({
-    authStrategy: new LocalAuth({ dataPath: new URL("../.wwebjs_auth/", import.meta.url).pathname.slice(1) }),
-    puppeteer: { headless: true },
-  });
+  const authDir = new URL("../baileys_auth/", import.meta.url).pathname.slice(1);
+  const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
-  client.on("qr", (qr) => {
-    console.log("\nWhatsApp se link karne ke liye ye QR scan karo (WhatsApp > Linked Devices):\n");
-    import("qrcode-terminal").then(({ default: qrcode }) => qrcode.generate(qr, { small: true }));
-  });
-
-  client.on("ready", async () => {
-    try {
-      const media = MessageMedia.fromFilePath(pdfPath.pathname.slice(1));
-      const chatId = `${TARGET_NUMBER}@c.us`;
-      const caption =
-        entries.length === 0
-          ? `MA Textile - ${today()}: aaj koi entry nahi hui.`
-          : `MA Textile Daily Ledger - ${today()} (${entries.length} entries)`;
-      await client.sendMessage(chatId, media, { caption });
-      console.log(`WhatsApp par bhej diya: ${TARGET_NUMBER}`);
-    } catch (err) {
-      console.error("WhatsApp send failed:", err);
-    } finally {
-      await client.destroy();
-      process.exit(0);
+  async function sendReport(sock) {
+    const [result] = await sock.onWhatsApp(TARGET_NUMBER);
+    if (!result?.exists) {
+      console.error(
+        `${TARGET_NUMBER} WhatsApp par registered nahi mila. Number format check karo (country code ke saath, koi + ya space na ho).`
+      );
+      return;
     }
-  });
+    console.log(`Number verified: ${result.jid}`);
+    const pdfBuffer = readFileSync(pdfPath);
+    const caption =
+      entries.length === 0
+        ? `MA Textile - ${today()}: aaj koi entry nahi hui.`
+        : `MA Textile Daily Ledger - ${today()} (${entries.length} entries)`;
+    const sentMsg = await sock.sendMessage(result.jid, {
+      document: pdfBuffer,
+      mimetype: "application/pdf",
+      fileName: `ledger-${today()}.pdf`,
+      caption,
+    });
+    console.log(`WhatsApp par bhej diya: ${TARGET_NUMBER} (msg id: ${sentMsg?.key?.id})`);
+  }
 
-  client.on("auth_failure", (msg) => {
-    console.error("WhatsApp auth failed:", msg);
-    process.exit(1);
-  });
+  function connect() {
+    const sock = makeWASocket({
+      auth: state,
+      logger: pino({ level: "silent" }),
+    });
 
-  await client.initialize();
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        console.log("\nWhatsApp se link karne ke liye ye QR scan karo (WhatsApp > Linked Devices):\n");
+        qrcode.generate(qr, { small: true });
+      }
+
+      if (connection === "open") {
+        try {
+          await sendReport(sock);
+        } catch (err) {
+          console.error("WhatsApp send failed:", err);
+        } finally {
+          sock.end(undefined);
+          process.exit(0);
+        }
+      } else if (connection === "close") {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        if (loggedOut) {
+          console.error("Logged out - baileys_auth/ delete karke dobara QR scan karo.");
+          process.exit(1);
+        }
+        // restartRequired (515) and other transient codes: WhatsApp expects a reconnect
+        // right after QR pairing, so retry with the same (now-saved) credentials.
+        console.log(`Connection band hua (status ${statusCode}), reconnect ho raha hai...`);
+        connect();
+      }
+    });
+  }
+
+  connect();
 }
 
 main().catch((err) => {

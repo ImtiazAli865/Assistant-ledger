@@ -4,4 +4,5 @@ my-ledger.json
 logs/
 .wwebjs_auth/
 .wwebjs_cache/
+baileys_auth/
 reports/
