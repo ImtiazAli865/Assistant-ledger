@@ -39,6 +39,13 @@ async function loadItemRates() {
   return doc.exists ? doc.data().rates || {} : {};
 }
 
+// Sab worker payments Firestore se load karo
+async function loadPayments() {
+  const userRef = await getUserRef();
+  const snap = await userRef.collection("payments").get();
+  return snap.docs.map((d) => d.data());
+}
+
 // 1. Server banao - naam aur version do
 const server = new McpServer({
   name: "ledger-mcp",
@@ -135,7 +142,39 @@ server.tool(
   }
 );
 
-// 6. Server ko chalao
+// 6. TOOL #5: Sab workers ka balance (total kaam - total paid)
+server.tool(
+  "get_balance",
+  "Sab workers ka balance nikalo (total kaam minus total paid amount)",
+  {},
+  async () => {
+    const [entries, payments] = await Promise.all([loadEntries(), loadPayments()]);
+
+    const workByWorker = new Map();
+    for (const e of entries) {
+      const key = e.worker || "";
+      const total = e.total ?? e.pieces * e.rate;
+      workByWorker.set(key, (workByWorker.get(key) || 0) + total);
+    }
+
+    const paidByWorker = new Map();
+    for (const p of payments) {
+      const key = p.worker || "";
+      paidByWorker.set(key, (paidByWorker.get(key) || 0) + (Number(p.amount) || 0));
+    }
+
+    const workers = [...new Set([...workByWorker.keys(), ...paidByWorker.keys()])].sort();
+    const lines = workers.map((w) => {
+      const work = workByWorker.get(w) || 0;
+      const paid = paidByWorker.get(w) || 0;
+      return `${w}: kaam Rs. ${work} - paid Rs. ${paid} = balance Rs. ${work - paid}`;
+    });
+
+    return { content: [{ type: "text", text: lines.join("\n") }] };
+  }
+);
+
+// 7. Server ko chalao
 const transport = new StdioServerTransport();
 await server.connect(transport);
 console.error("Ledger MCP server chal raha hai...");
