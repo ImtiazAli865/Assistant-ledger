@@ -49,10 +49,49 @@ a {
 }
 
 .container {
-  max-width: 880px;
+  max-width: 1200px;
   margin: 0 auto;
   padding: 3rem 1.5rem;
   width: 100%;
+}
+
+.layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 1.5rem;
+}
+
+.office-col {
+  flex: 0 0 60%;
+  max-width: 60%;
+}
+
+.chat-col {
+  flex: 0 0 40%;
+  max-width: 40%;
+  display: flex;
+  flex-direction: column;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+@media (max-width: 899px) {
+  .layout {
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  .office-col,
+  .chat-col {
+    flex: 1 1 auto;
+    max-width: 100%;
+    width: 100%;
+  }
+
+  .chat-col {
+    max-height: none;
+    overflow-y: visible;
+  }
 }
 
 h1 {
@@ -122,13 +161,130 @@ h1 {
   color: #d33;
 }
 
+/* System orb (WebGL/Three.js particle sphere + SVG connected nodes) */
+
+.system-orb {
+  width: 100%;
+  margin-bottom: 1.25rem;
+}
+
+.orb-row {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  height: 200px;
+}
+
+.orb-lines {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: block;
+}
+
+.node-label {
+  fill: #8b96ad;
+  font-size: 9px;
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+.node-curve {
+  fill: none;
+  stroke-width: 1.5;
+  opacity: 0.5;
+}
+
+.node-curve.active {
+  opacity: 0.95;
+  stroke-width: 2.5;
+}
+
+.tool-pulse {
+  opacity: 0;
+}
+
+.tool-pulse.visible {
+  opacity: 0.8;
+  offset-distance: 60%;
+}
+
+.orb-canvas-col {
+  position: relative;
+  flex: 0 0 190px;
+  width: 190px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.orb-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.orb-canvas-wrap canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.status-label-html {
+  position: absolute;
+  bottom: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 10px;
+  font-family: Arial, Helvetica, sans-serif;
+  letter-spacing: 0.5px;
+  color: #7b869e;
+  white-space: nowrap;
+}
+
+.status-label-html.active {
+  color: #c6cee0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .node-curve {
+    transition: opacity 0.4s ease, stroke-width 0.4s ease;
+  }
+
+  .status-label-html {
+    transition: color 0.4s ease;
+  }
+
+  .tool-pulse.visible {
+    offset-distance: 0%;
+    offset-rotate: 0deg;
+    animation: pulse-travel 0.9s linear infinite;
+  }
+
+  @keyframes pulse-travel {
+    0% {
+      offset-distance: 0%;
+      opacity: 0;
+    }
+    10% {
+      opacity: 1;
+    }
+    90% {
+      opacity: 1;
+    }
+    100% {
+      offset-distance: 100%;
+      opacity: 0;
+    }
+  }
+}
+
 /* Pixel-art office scene (SVG, top-down game-map style) */
 
 .office-scene {
   position: relative;
   width: 100%;
   height: 400px;
-  margin-bottom: 1.25rem;
   border: 1px solid #4b5262;
   border-radius: 8px;
   overflow: hidden;
@@ -145,12 +301,22 @@ h1 {
   fill: #2c3140;
 }
 
+.tile-line {
+  fill: none;
+  stroke: #aab4c4;
+  stroke-opacity: 0.1;
+  stroke-width: 1;
+}
+
 .wall {
-  fill: #55607a;
+  fill: #6b7694;
+  stroke: #3a4152;
+  stroke-width: 1;
 }
 
 .wall-outer {
-  stroke: #55607a;
+  fill: none;
+  stroke: #6b7694;
   stroke-width: 6;
 }
 
@@ -177,14 +343,32 @@ h1 {
   fill: #171a21;
 }
 
-.monitor-screen {
-  fill: #4fd67a;
-}
-
 .chair {
   fill: #414b60;
   stroke: #232838;
   stroke-width: 1;
+}
+
+.papers {
+  fill: #e8e4da;
+  stroke: #c9c4b6;
+  stroke-width: 0.5;
+}
+
+.papers-2 {
+  fill: #d3cdbb;
+  stroke: #c9c4b6;
+  stroke-width: 0.5;
+}
+
+.mug-body {
+  fill: #d9605a;
+}
+
+.mug-handle {
+  fill: none;
+  stroke: #d9605a;
+  stroke-width: 2;
 }
 
 /* Filing cabinets */
@@ -242,6 +426,79 @@ h1 {
 
 .cooler-base {
   fill: #4c6f8c;
+}
+
+/* Printer */
+
+.printer-body {
+  fill: #4a5268;
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.printer-tray {
+  fill: #38404f;
+}
+
+.printer-paper {
+  fill: #e8e4da;
+}
+
+.printer-light {
+  fill: #5fd67a;
+}
+
+/* Couch */
+
+.couch-back,
+.couch-seat,
+.couch-arm {
+  fill: #5c6f8a;
+  stroke: #3a4658;
+  stroke-width: 1;
+}
+
+.couch-cushion {
+  fill: #748bab;
+}
+
+/* Rug */
+
+.rug {
+  fill: #4a5568;
+  opacity: 0.45;
+}
+
+.rug-inner {
+  fill: none;
+  stroke: #6b7694;
+  stroke-width: 1.5;
+  opacity: 0.5;
+}
+
+/* Wall posters + clock */
+
+.poster {
+  fill: #3a4152;
+  stroke: #7b869e;
+  stroke-width: 1;
+}
+
+.poster-line {
+  stroke: #7b869e;
+  stroke-width: 1.5;
+}
+
+.clock-face {
+  fill: #3a4152;
+  stroke: #7b869e;
+  stroke-width: 1.5;
+}
+
+.clock-hand {
+  stroke: #c6cee0;
+  stroke-width: 1.5;
+  stroke-linecap: round;
 }
 
 .cooler-jug {
