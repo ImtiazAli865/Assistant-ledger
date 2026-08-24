@@ -49,7 +49,7 @@ a {
 }
 
 .container {
-  max-width: 640px;
+  max-width: 880px;
   margin: 0 auto;
   padding: 3rem 1.5rem;
   width: 100%;
@@ -120,4 +120,271 @@ h1 {
 .error {
   margin-top: 1rem;
   color: #d33;
+}
+
+/* Pixel-art office scene (SVG, top-down game-map style) */
+
+.office-scene {
+  position: relative;
+  width: 100%;
+  height: 400px;
+  margin-bottom: 1.25rem;
+  border: 1px solid #4b5262;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #1c2029;
+}
+
+.office-scene svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.room-fill {
+  fill: #2c3140;
+}
+
+.wall {
+  fill: #55607a;
+}
+
+.wall-outer {
+  stroke: #55607a;
+  stroke-width: 6;
+}
+
+.room-label {
+  fill: #7b869e;
+  font-size: 11px;
+  font-family: Arial, Helvetica, sans-serif;
+  letter-spacing: 0.5px;
+}
+
+/* Desks */
+
+.desk-top {
+  fill: #3d4a63;
+  stroke: #232838;
+  stroke-width: 1;
+}
+
+.desk-leg {
+  fill: #232838;
+}
+
+.monitor-frame {
+  fill: #171a21;
+}
+
+.monitor-screen {
+  fill: #4fd67a;
+}
+
+.chair {
+  fill: #414b60;
+  stroke: #232838;
+  stroke-width: 1;
+}
+
+/* Filing cabinets */
+
+.cabinet-body {
+  fill: #525d75;
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.cabinet-highlight {
+  fill: #5c6a8a;
+  stroke: #7b869e;
+}
+
+.cabinet-drawer-line {
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.cabinet-handle {
+  fill: #c7ccd6;
+}
+
+/* Shelves */
+
+.shelf {
+  fill: #464f63;
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.shelf-line {
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.shelf-item {
+  fill: #7b869e;
+}
+
+/* Plants + water cooler */
+
+.plant-pot {
+  fill: #6b4a34;
+}
+
+.plant-leaf {
+  fill: #4c8c5c;
+}
+
+.cooler-body {
+  fill: #7fa8c9;
+}
+
+.cooler-base {
+  fill: #4c6f8c;
+}
+
+.cooler-jug {
+  fill: #bfe0f2;
+  opacity: 0.85;
+}
+
+/* Name labels */
+
+.name-label {
+  fill: #c6cee0;
+  font-size: 10px;
+  font-family: Arial, Helvetica, sans-serif;
+  font-weight: bold;
+}
+
+/* Speech bubble */
+
+.speech-bubble rect {
+  fill: #f7f7f2;
+  stroke: #333;
+  stroke-width: 1;
+}
+
+.speech-bubble polygon {
+  fill: #f7f7f2;
+  stroke: #333;
+  stroke-width: 1;
+}
+
+.speech-bubble text {
+  fill: #222;
+  font-size: 9px;
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+/* Character */
+
+.pixel-char {
+  transition: transform 0.9s ease-in-out;
+}
+
+.pixel-char .facing {
+  transition: transform 0.15s linear;
+}
+
+.pixel-char .shadow {
+  fill: #000;
+  opacity: 0.28;
+}
+
+.pixel-char .foot {
+  fill: #20232b;
+}
+
+.pixel-char .eye {
+  fill: #20232b;
+}
+
+/* Sitting at the desk: legs and feet tucked under it, small typing bob */
+
+.pixel-char.sitting .leg,
+.pixel-char.sitting .foot {
+  opacity: 0;
+}
+
+.pixel-char.sitting .arm {
+  animation: type-bob 0.5s steps(2, jump-none) infinite alternate;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+/* Walking between the desk and the cabinet: legs and arms swing */
+
+.pixel-char.walking .leg-left {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .leg-right {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite reverse;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .arm-left {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite reverse;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .arm-right {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .rig {
+  animation: bob 0.28s steps(2, jump-none) infinite;
+}
+
+@keyframes type-bob {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(1px);
+  }
+}
+
+@keyframes leg-swing {
+  0% {
+    transform: translateX(-2px);
+  }
+  100% {
+    transform: translateX(2px);
+  }
+}
+
+@keyframes bob {
+  0% {
+    transform: translateY(0);
+  }
+  100% {
+    transform: translateY(-1px);
+  }
+}
+
+/* Standing at the cabinet, working: arms reach for a drawer */
+
+.pixel-char.working .arm-left,
+.pixel-char.working .arm-right {
+  animation: reach 0.6s steps(2, jump-none) infinite alternate;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+@keyframes reach {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-2px);
+  }
 }
