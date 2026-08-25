@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import * as THREE from "three";
 
 type ChatEvent =
@@ -12,6 +12,64 @@ type ChatEvent =
 
 type LogEntry = { id: number; label: string };
 type Phase = "idle" | "thinking" | "tool" | "done";
+
+// Minimal typing for the Web Speech API — not part of TS's DOM lib, and only
+// the constructor + fields this file actually touches are declared here.
+interface SpeechRecognitionAlternative {
+  transcript: string;
+}
+interface SpeechRecognitionResult {
+  readonly length: number;
+  isFinal: boolean;
+  [index: number]: SpeechRecognitionAlternative;
+}
+interface SpeechRecognitionResultList {
+  readonly length: number;
+  [index: number]: SpeechRecognitionResult;
+}
+interface SpeechRecognitionEvent extends Event {
+  resultIndex: number;
+  results: SpeechRecognitionResultList;
+}
+interface SpeechRecognitionErrorEvent extends Event {
+  error: string;
+}
+interface SpeechRecognition extends EventTarget {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  start(): void;
+  stop(): void;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+}
+
+declare global {
+  interface Window {
+    SpeechRecognition?: new () => SpeechRecognition;
+    webkitSpeechRecognition?: new () => SpeechRecognition;
+  }
+}
+
+function getSpeechRecognitionCtor(): (new () => SpeechRecognition) | null {
+  if (typeof window === "undefined") return null;
+  return window.SpeechRecognition ?? window.webkitSpeechRecognition ?? null;
+}
+
+// Browser support never changes at runtime, so no subscription is needed —
+// this just gives SSR (no `window`) and the client's first paint the same
+// answer, then lets the client re-check without an effect-driven setState.
+function subscribeNever() {
+  return () => {};
+}
+function getMicSupportedSnapshot(): boolean {
+  return getSpeechRecognitionCtor() !== null;
+}
+function getMicSupportedServerSnapshot(): boolean {
+  return false;
+}
+
 type ToolKey =
   | "list_workers"
   | "get_balance"
@@ -80,6 +138,16 @@ function IconSend() {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+    </svg>
+  );
+}
+
+function IconMic() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <rect x={7} y={2} width={6} height={11} rx={3} stroke="currentColor" strokeWidth="1.5" />
+      <path d="M4 9.5a6 6 0 0 0 12 0" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M10 15.5V18M7 18h6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
     </svg>
   );
 }
@@ -293,8 +361,8 @@ type ThreeOrbState = {
   renderStatic: () => void;
 };
 
-function orbTargetsForPhase(phase: Phase) {
-  const active = phase === "thinking" || phase === "tool";
+function orbTargetsForPhase(phase: Phase, listening: boolean) {
+  const active = phase === "thinking" || phase === "tool" || listening;
   return {
     spread: active ? 1.34 : 1.0,
     brightness: active ? 1.0 : 0.58,
@@ -311,18 +379,28 @@ function orbTargetsForPhase(phase: Phase) {
 // Plain WebGL via Three.js (no React Three Fiber). The scene, renderer, and
 // render loop are created once on mount and read the latest phase through a
 // ref, so tool-call state changes don't tear down/recreate the WebGL context.
-function ThreeOrb({ phase }: { phase: Phase }) {
+function ThreeOrb({
+  phase,
+  listening,
+  micLevelRef,
+}: {
+  phase: Phase;
+  listening: boolean;
+  micLevelRef: React.RefObject<number>;
+}) {
   const mountRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const phaseRef = useRef(phase);
+  const listeningRef = useRef(listening);
   const stateRef = useRef<ThreeOrbState | null>(null);
 
   useEffect(() => {
     phaseRef.current = phase;
+    listeningRef.current = listening;
     if (stateRef.current?.reducedMotion) {
       stateRef.current.renderStatic();
     }
-  }, [phase]);
+  }, [phase, listening]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -476,7 +554,7 @@ function ThreeOrb({ phase }: { phase: Phase }) {
     const baseCameraZ = camera.position.z;
 
     function renderStatic() {
-      const t = orbTargetsForPhase(phaseRef.current);
+      const t = orbTargetsForPhase(phaseRef.current, listeningRef.current);
       material.uniforms.uSpread.value = t.spread;
       material.uniforms.uBrightness.value = t.brightness;
       material.uniforms.uSizeScale.value = t.sizeScale;
@@ -500,13 +578,20 @@ function ThreeOrb({ phase }: { phase: Phase }) {
       const animate = (time: number) => {
         const dt = Math.min(time - lastTime, 100);
         lastTime = time;
-        const t = orbTargetsForPhase(phaseRef.current);
+        const t = orbTargetsForPhase(phaseRef.current, listeningRef.current);
         // Frame-rate independent easing: converges toward the target smoothly
         // regardless of the interval between frames.
         const ease = 1 - Math.pow(0.001, dt / 1000);
 
-        material.uniforms.uSpread.value = lerp(material.uniforms.uSpread.value, t.spread, ease);
-        material.uniforms.uBrightness.value = lerp(material.uniforms.uBrightness.value, t.brightness, ease);
+        // While listening, live mic volume (0..1) drives spread/brightness on
+        // top of the phase target — louder speech spreads/brightens the orb,
+        // silence settles it back toward the base "active" look.
+        const micLevel = listeningRef.current ? micLevelRef.current : 0;
+        const spreadTarget = listeningRef.current ? t.spread + micLevel * 0.55 : t.spread;
+        const brightnessTarget = listeningRef.current ? Math.min(1, t.brightness + micLevel * 0.5) : t.brightness;
+
+        material.uniforms.uSpread.value = lerp(material.uniforms.uSpread.value, spreadTarget, ease);
+        material.uniforms.uBrightness.value = lerp(material.uniforms.uBrightness.value, brightnessTarget, ease);
         material.uniforms.uSizeScale.value = lerp(material.uniforms.uSizeScale.value, t.sizeScale, ease);
         material.uniforms.uTime.value = time / 1000;
         currentSpeed = lerp(currentSpeed, t.speed, ease);
@@ -562,7 +647,10 @@ function ThreeOrb({ phase }: { phase: Phase }) {
       renderer.dispose();
       stateRef.current = null;
     };
-  }, []);
+    // micLevelRef's identity is stable (created once via useRef in the
+    // parent) — listed only to satisfy exhaustive-deps, not because it
+    // should re-run this mount-once WebGL setup.
+  }, [micLevelRef]);
 
   return (
     <div ref={mountRef} className="orb-canvas-wrap">
@@ -571,10 +659,21 @@ function ThreeOrb({ phase }: { phase: Phase }) {
   );
 }
 
-function SystemOrb({ phase, tool }: { phase: Phase; tool: string | null }) {
-  const active = phase === "thinking" || phase === "tool";
+function SystemOrb({
+  phase,
+  tool,
+  listening,
+  micLevelRef,
+}: {
+  phase: Phase;
+  tool: string | null;
+  listening: boolean;
+  micLevelRef: React.RefObject<number>;
+}) {
+  const active = phase === "thinking" || phase === "tool" || listening;
   const toolActive = phase === "tool";
   const activeStation = toolActive && tool ? TOOL_STATION[tool] ?? null : null;
+  const statusLabel = listening ? "LISTENING" : active ? "THINKING" : "SYSTEM ACTIVE";
 
   return (
     <div className="system-orb">
@@ -605,10 +704,8 @@ function SystemOrb({ phase, tool }: { phase: Phase; tool: string | null }) {
         </svg>
 
         <div className="orb-canvas-col">
-          <ThreeOrb phase={phase} />
-          <div className={`status-label-html${active ? " active" : ""}`}>
-            {active ? "THINKING" : "SYSTEM ACTIVE"}
-          </div>
+          <ThreeOrb phase={phase} listening={listening} micLevelRef={micLevelRef} />
+          <div className={`status-label-html${active ? " active" : ""}`}>{statusLabel}</div>
         </div>
 
         <svg
@@ -1052,6 +1149,148 @@ export default function Home() {
     setLog((prev) => [...prev, { id: nextId.current, label }]);
   }
 
+  const [listening, setListening] = useState(false);
+  const micSupported = useSyncExternalStore(subscribeNever, getMicSupportedSnapshot, getMicSupportedServerSnapshot);
+  const [micError, setMicError] = useState("");
+  const recognitionRef = useRef<SpeechRecognition | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const volumeRafRef = useRef<number | null>(null);
+  const micLevelRef = useRef(0);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const askRef = useRef<() => void>(() => {});
+
+  function stopListening() {
+    if (silenceTimerRef.current !== null) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    const recognition = recognitionRef.current;
+    if (recognition) {
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try {
+        recognition.stop();
+      } catch {
+        // already stopped
+      }
+      recognitionRef.current = null;
+    }
+    if (volumeRafRef.current !== null) {
+      cancelAnimationFrame(volumeRafRef.current);
+      volumeRafRef.current = null;
+    }
+    analyserRef.current = null;
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) track.stop();
+      micStreamRef.current = null;
+    }
+    micLevelRef.current = 0;
+    setListening(false);
+  }
+
+  // Cleanup on unmount only — refs stay current across renders, so the
+  // closure captured at mount is enough to tear everything down safely.
+  useEffect(() => {
+    return () => stopListening();
+  }, []);
+
+  async function startListening() {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor || listening) return;
+    setMicError("");
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      setMicError(
+        err instanceof DOMException && err.name === "NotAllowedError"
+          ? "Microphone permission denied hai. Browser settings mein mic allow karke dobara try karein."
+          : "Microphone access nahi mil saka."
+      );
+      return;
+    }
+    micStreamRef.current = stream;
+
+    const AudioContextCtor =
+      window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const audioCtx = new AudioContextCtor();
+    const source = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    audioCtxRef.current = audioCtx;
+    analyserRef.current = analyser;
+
+    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+    const sampleVolume = () => {
+      if (!analyserRef.current) return;
+      analyserRef.current.getByteTimeDomainData(dataArray);
+      let sumSquares = 0;
+      for (let i = 0; i < dataArray.length; i++) {
+        const v = (dataArray[i] - 128) / 128;
+        sumSquares += v * v;
+      }
+      const rms = Math.sqrt(sumSquares / dataArray.length);
+      micLevelRef.current = Math.min(1, rms * 4);
+      volumeRafRef.current = requestAnimationFrame(sampleVolume);
+    };
+    volumeRafRef.current = requestAnimationFrame(sampleVolume);
+
+    const recognition = new Ctor();
+    recognition.lang = "en-IN";
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    const AUTO_SUBMIT_SILENCE_MS = 1500;
+
+    recognition.onresult = (event) => {
+      let combined = "";
+      for (let i = 0; i < event.results.length; i++) {
+        combined += event.results[i][0].transcript;
+      }
+      setQuestion(combined);
+
+      if (silenceTimerRef.current !== null) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        stopListening();
+        askRef.current();
+      }, AUTO_SUBMIT_SILENCE_MS);
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        setMicError("Microphone permission denied hai. Browser settings mein mic allow karke dobara try karein.");
+      } else if (event.error !== "aborted" && event.error !== "no-speech") {
+        setMicError("Voice recognition mein masla aa gaya, dobara koshish karein.");
+      }
+      stopListening();
+    };
+
+    recognition.onend = () => {
+      stopListening();
+    };
+
+    recognitionRef.current = recognition;
+    recognition.start();
+    setListening(true);
+  }
+
+  function toggleListening() {
+    if (listening) {
+      stopListening();
+    } else {
+      startListening();
+    }
+  }
+
   async function ask() {
     const q = question.trim();
     if (!q || loading) return;
@@ -1118,6 +1357,10 @@ export default function Home() {
     }
   }
 
+  useEffect(() => {
+    askRef.current = ask;
+  });
+
   return (
     <main className="container">
       <h1>LedgerFlow Assistant</h1>
@@ -1131,7 +1374,7 @@ export default function Home() {
             {PANEL_STATUS[phase].label}
           </span>
         </div>
-        <SystemOrb phase={phase} tool={activeTool} />
+        <SystemOrb phase={phase} tool={activeTool} listening={listening} micLevelRef={micLevelRef} />
         <PixelOfficeScene phase={phase} tool={activeTool} />
       </div>
 
@@ -1150,10 +1393,28 @@ export default function Home() {
               onKeyDown={(e) => e.key === "Enter" && ask()}
               disabled={loading}
             />
+            {micSupported && (
+              <button
+                type="button"
+                className={`mic-button${listening ? " listening" : ""}`}
+                onClick={toggleListening}
+                disabled={loading}
+                aria-label={listening ? "Stop listening" : "Speak your question"}
+                title={listening ? "Stop listening" : "Speak your question"}
+              >
+                <IconMic />
+                {listening && <span className="mic-pulse-dot" />}
+              </button>
+            )}
             <button onClick={ask} disabled={loading || !question.trim()}>
               {loading ? "Asking..." : "Ask"}
             </button>
           </div>
+
+          {!micSupported && (
+            <p className="mic-unsupported-note">Voice input is not supported in this browser.</p>
+          )}
+          {micError && <div className="mic-error">{micError}</div>}
 
           {log.length > 0 && (
             <ul className="status-log">
