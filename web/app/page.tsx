@@ -108,9 +108,44 @@ function setVoiceEnabledPersisted(value: boolean) {
   for (const listener of voiceEnabledListeners) listener();
 }
 
-// Preferred spoken-voice languages in priority order — Urdu first, then Hindi,
-// then Indian English as the most likely fallback to still sound natural.
-const PREFERRED_SPEECH_LANGS = ["ur-PK", "hi-IN", "en-IN"];
+// Preferred spoken-voice languages in priority order, keyed by which
+// language the answer text itself is in — Urdu replies look for an
+// Urdu/Hindi-accented voice first, English replies look for an Indian/US/UK
+// English voice first, both falling back toward the other if unavailable.
+const PREFERRED_SPEECH_LANGS: Record<"ur" | "en", string[]> = {
+  ur: ["ur-PK", "hi-IN", "en-IN"],
+  en: ["en-IN", "en-US", "en-GB"],
+};
+
+// Roman-Urdu function words/particles that show up in almost every Urdu
+// clause ("hai", "ka", "ki", "mein", ...) but essentially never in genuine
+// English sentences — a couple of hits is a reliable enough signal since
+// the system prompt already makes the model answer in the asker's language.
+const URDU_MARKERS = [
+  " hai", " hain", " ka ", " ki ", " ke ", " ko ", " se ", " mein", " aur ",
+  " kya", " nahi", " kar", " raha", " rahi", " rahe", " sirf", " abhi",
+  " kitna", " kitni", " sab", " liye", " banta", " bante", " chahiye",
+  " karein", " dein", " lein", " hoon", " tha ", " thi ", " the ", " ji ",
+  " apna", " apni",
+];
+
+function detectReplyLanguage(text: string): "ur" | "en" {
+  const padded = ` ${text.toLowerCase()} `;
+  const urduHits = URDU_MARKERS.reduce((count, marker) => count + (padded.includes(marker) ? 1 : 0), 0);
+  return urduHits >= 2 ? "ur" : "en";
+}
+
+// Name-based heuristic for picking a male-sounding system voice — the
+// SpeechSynthesisVoice API exposes no gender field, so this is the only
+// signal available across browsers/OSes.
+const MALE_VOICE_HINTS = ["male", "david", "mark", "guy", "ravi", "hemant", "man"];
+const FEMALE_VOICE_HINTS = ["female", "zira", "susan", "heera", "woman", "samantha"];
+
+function isLikelyMaleVoice(voice: SpeechSynthesisVoice): boolean {
+  const name = voice.name.toLowerCase();
+  if (FEMALE_VOICE_HINTS.some((hint) => name.includes(hint))) return false;
+  return MALE_VOICE_HINTS.some((hint) => name.includes(hint));
+}
 
 function loadSpeechVoices(): Promise<SpeechSynthesisVoice[]> {
   return new Promise((resolve) => {
@@ -127,17 +162,31 @@ function loadSpeechVoices(): Promise<SpeechSynthesisVoice[]> {
   });
 }
 
-function pickSpeechVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
-  for (const lang of PREFERRED_SPEECH_LANGS) {
+// Prefers a male voice matching the reply's language, but never drops the
+// language match just to get a male voice — matching language outranks
+// matching gender, since a wrong-language voice reads worse than a wrong-gender one.
+function pickSpeechVoice(voices: SpeechSynthesisVoice[], replyLang: "ur" | "en"): SpeechSynthesisVoice | null {
+  const langs = PREFERRED_SPEECH_LANGS[replyLang];
+
+  for (const lang of langs) {
+    const exactMale = voices.find((v) => v.lang?.toLowerCase() === lang.toLowerCase() && isLikelyMaleVoice(v));
+    if (exactMale) return exactMale;
+  }
+  for (const lang of langs) {
+    const prefix = lang.split("-")[0].toLowerCase();
+    const partialMale = voices.find((v) => v.lang?.toLowerCase().startsWith(prefix) && isLikelyMaleVoice(v));
+    if (partialMale) return partialMale;
+  }
+  for (const lang of langs) {
     const exact = voices.find((v) => v.lang?.toLowerCase() === lang.toLowerCase());
     if (exact) return exact;
   }
-  for (const lang of PREFERRED_SPEECH_LANGS) {
+  for (const lang of langs) {
     const prefix = lang.split("-")[0].toLowerCase();
     const partial = voices.find((v) => v.lang?.toLowerCase().startsWith(prefix));
     if (partial) return partial;
   }
-  return voices[0] ?? null;
+  return voices.find(isLikelyMaleVoice) ?? voices[0] ?? null;
 }
 
 type ToolKey =
@@ -1396,9 +1445,11 @@ export default function Home() {
   }
 
   // Speaks `text` aloud via the Web Speech API, picking the best available
-  // Urdu/Hindi-accented voice. Stops the mic first so it can't hear itself,
-  // and — once the user hasn't hit Stop — resumes listening after speech ends
-  // so the conversation stays hands-free.
+  // male voice matching the language the reply is actually in (English
+  // question -> English voice, Urdu question -> Urdu/Hindi voice, since the
+  // system prompt already answers in the asker's language). Stops the mic
+  // first so it can't hear itself, and — once the user hasn't hit Stop —
+  // resumes listening after speech ends so the conversation stays hands-free.
   function speak(text: string) {
     if (!ttsSupported || !voiceEnabled || !text.trim()) return;
 
@@ -1406,14 +1457,16 @@ export default function Home() {
     window.speechSynthesis.cancel();
     autoRestartRef.current = true;
 
+    const replyLang = detectReplyLanguage(text);
+
     loadSpeechVoices().then((voices) => {
       const utterance = new SpeechSynthesisUtterance(text);
-      const voice = pickSpeechVoice(voices);
+      const voice = pickSpeechVoice(voices, replyLang);
       if (voice) {
         utterance.voice = voice;
         utterance.lang = voice.lang;
       } else {
-        utterance.lang = "ur-PK";
+        utterance.lang = replyLang === "ur" ? "ur-PK" : "en-US";
       }
 
       utterance.onstart = () => setSpeaking(true);
