@@ -618,413 +618,391 @@ function SystemOrb({ phase, tool }: { phase: Phase; tool: string | null }) {
   );
 }
 
-// --- Low-poly 3D office scene -------------------------------------------
+// --- Pixel-art office scene ----------------------------------------------
 //
-// A small, stylized isometric office rendered with plain Three.js primitives
-// (capsules, boxes, spheres — no external models). Four desks/"stations"
-// match the STATION_META above; a single teal "assistant" character walks
-// from a home position to whichever station's tool is currently running,
-// mirroring the phase/tool state exactly like the orb does.
+// A top-down, retro-game-style office (hand-drawn SVG, no external sprite
+// assets) with four walled rooms — one per station — connected by an open
+// aisle. Each room has a seated worker at a desk; a single teal "assistant"
+// character walks the aisle to whichever room's tool is currently running
+// and pops a speech bubble with what it's doing, mirroring the hub above.
 
-const STATION_X: Record<StationKey, number> = {
-  ledger: -3.3,
-  balance: -1.1,
-  payments: 1.1,
-  reports: 3.3,
-};
+type Point = { x: number; y: number };
+type HairStyle = "cap" | "spiky" | "ponytail" | "fringe";
 
-const STATION_DESK_Z = -1.05;
-const STATION_VISIT_Z = 0.55;
-const ASSISTANT_HOME = { x: 0, z: 2.15 };
+// Must match the .pixel-char { transition: transform ... } duration in globals.css.
+const WALK_DURATION_MS = 900;
 
-function makeGridTexture(): THREE.CanvasTexture {
-  const size = 512;
-  const c = document.createElement("canvas");
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#161a24";
-  ctx.fillRect(0, 0, size, size);
-  ctx.strokeStyle = "rgba(255,255,255,0.05)";
-  ctx.lineWidth = 1;
-  const step = size / 14;
-  for (let i = 0; i <= 14; i++) {
-    ctx.beginPath();
-    ctx.moveTo(i * step, 0);
-    ctx.lineTo(i * step, size);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, i * step);
-    ctx.lineTo(size, i * step);
-    ctx.stroke();
-  }
-  const texture = new THREE.CanvasTexture(c);
-  texture.needsUpdate = true;
-  return texture;
-}
-
-type PersonRig = {
-  root: THREE.Group;
-  legL: THREE.Group;
-  legR: THREE.Group;
-  armL: THREE.Group;
-  armR: THREE.Group;
-  head: THREE.Mesh;
-};
-
-function buildPersonRig(bodyColor: number, opts?: { seated?: boolean }): PersonRig {
-  const root = new THREE.Group();
-  const bodyMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.55, metalness: 0.08 });
-  const skinMat = new THREE.MeshStandardMaterial({ color: 0xe3ac7c, roughness: 0.5 });
-
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.3, 4, 8), bodyMat);
-  torso.position.y = 0.62;
-  root.add(torso);
-
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.15, 16, 12), skinMat);
-  head.position.y = 1.0;
-  root.add(head);
-
-  const legGeo = new THREE.CapsuleGeometry(0.065, 0.3, 4, 6);
-  const legL = new THREE.Group();
-  legL.position.set(-0.09, 0.42, 0);
-  const legMeshL = new THREE.Mesh(legGeo, bodyMat);
-  legMeshL.position.y = -0.17;
-  legL.add(legMeshL);
-
-  const legR = new THREE.Group();
-  legR.position.set(0.09, 0.42, 0);
-  const legMeshR = new THREE.Mesh(legGeo, bodyMat);
-  legMeshR.position.y = -0.17;
-  legR.add(legMeshR);
-
-  const armGeo = new THREE.CapsuleGeometry(0.05, 0.26, 4, 6);
-  const armL = new THREE.Group();
-  armL.position.set(-0.22, 0.76, 0);
-  const armMeshL = new THREE.Mesh(armGeo, bodyMat);
-  armMeshL.position.y = -0.15;
-  armL.add(armMeshL);
-
-  const armR = new THREE.Group();
-  armR.position.set(0.22, 0.76, 0);
-  const armMeshR = new THREE.Mesh(armGeo, bodyMat);
-  armMeshR.position.y = -0.15;
-  armR.add(armMeshR);
-
-  if (!opts?.seated) {
-    root.add(legL, legR);
-  }
-  root.add(armL, armR);
-
-  return { root, legL, legR, armL, armR, head };
-}
-
-type Station = {
-  key: StationKey;
-  group: THREE.Group;
-  padMat: THREE.MeshBasicMaterial;
-  screenMat: THREE.MeshStandardMaterial;
-  worker: PersonRig;
-  phaseOffset: number;
-};
-
-function buildStation(key: StationKey, radialTex: THREE.Texture, index: number): Station {
-  const meta = STATION_META[key];
-  const group = new THREE.Group();
-  group.position.set(STATION_X[key], 0, STATION_DESK_Z);
-
-  const padMat = new THREE.MeshBasicMaterial({
-    map: radialTex,
-    color: meta.color,
-    transparent: true,
-    opacity: 0.14,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  const pad = new THREE.Mesh(new THREE.PlaneGeometry(2.3, 2.3), padMat);
-  pad.rotation.x = -Math.PI / 2;
-  pad.position.y = 0.012;
-  group.add(pad);
-
-  const deskMat = new THREE.MeshStandardMaterial({ color: 0x2b3242, roughness: 0.75 });
-  const legMat = new THREE.MeshStandardMaterial({ color: 0x1b202a, roughness: 0.85 });
-
-  const desk = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.07, 0.6), deskMat);
-  desk.position.y = 0.55;
-  group.add(desk);
-
-  const legGeo = new THREE.BoxGeometry(0.06, 0.5, 0.06);
-  for (const [lx, lz] of [
-    [-0.58, -0.22],
-    [0.58, -0.22],
-    [-0.58, 0.22],
-    [0.58, 0.22],
-  ] as const) {
-    const leg = new THREE.Mesh(legGeo, legMat);
-    leg.position.set(lx, 0.28, lz);
-    group.add(leg);
-  }
-
-  const frame = new THREE.Mesh(
-    new THREE.BoxGeometry(0.56, 0.38, 0.045),
-    new THREE.MeshStandardMaterial({ color: 0x12151d, roughness: 0.6 })
+function Desk({ x, y, screenColor = "#4fd67a" }: Point & { screenColor?: string }) {
+  return (
+    <g>
+      <rect className="desk-leg" x={x - 28} y={y + 22} width={6} height={12} />
+      <rect className="desk-leg" x={x + 22} y={y + 22} width={6} height={12} />
+      <rect className="desk-top" x={x - 32} y={y + 8} width={64} height={26} rx={2} />
+      <rect className="monitor-frame" x={x - 12} y={y - 10} width={24} height={18} rx={2} />
+      <rect className="monitor-screen" x={x - 9} y={y - 7} width={18} height={12} fill={screenColor} />
+      <rect className="papers papers-2" x={x - 27} y={y + 11} width={13} height={9} rx={1} />
+      <rect className="papers" x={x - 26} y={y + 13} width={13} height={9} rx={1} />
+      <rect className="mug-body" x={x + 16} y={y + 15} width={8} height={8} rx={2} />
+      <path className="mug-handle" d={`M ${x + 24},${y + 17} q4,0 4,3 q0,3 -4,3`} />
+    </g>
   );
-  frame.position.set(0, 0.85, -0.23);
-  group.add(frame);
+}
 
-  const screenMat = new THREE.MeshStandardMaterial({
-    color: meta.color,
-    emissive: new THREE.Color(meta.color),
-    emissiveIntensity: 0.35,
-    roughness: 0.3,
-  });
-  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.28), screenMat);
-  screen.position.set(0, 0.85, -0.206);
-  group.add(screen);
+function Chair({ x, y }: Point) {
+  return <rect className="chair" x={x - 9} y={y + 10} width={18} height={14} rx={3} />;
+}
 
-  const chairBack = new THREE.Mesh(
-    new THREE.BoxGeometry(0.4, 0.4, 0.06),
-    new THREE.MeshStandardMaterial({ color: 0x333c4d, roughness: 0.75 })
+function FilingCabinet({ x, y, highlight = false }: Point & { highlight?: boolean }) {
+  return (
+    <g>
+      <rect className={highlight ? "cabinet-body cabinet-highlight" : "cabinet-body"} x={x} y={y} width={50} height={72} rx={2} />
+      <line className="cabinet-drawer-line" x1={x} y1={y + 24} x2={x + 50} y2={y + 24} />
+      <line className="cabinet-drawer-line" x1={x} y1={y + 48} x2={x + 50} y2={y + 48} />
+      <rect className="cabinet-handle" x={x + 21} y={y + 9} width={8} height={3} rx={1} />
+      <rect className="cabinet-handle" x={x + 21} y={y + 33} width={8} height={3} rx={1} />
+      <rect className="cabinet-handle" x={x + 21} y={y + 57} width={8} height={3} rx={1} />
+    </g>
   );
-  chairBack.position.set(0, 0.5, 0.34);
-  group.add(chairBack);
-
-  const worker = buildPersonRig(meta.color, { seated: true });
-  worker.root.position.set(0, 0, 0.1);
-  worker.root.rotation.y = Math.PI;
-  group.add(worker.root);
-
-  return { key, group, padMat, screenMat, worker, phaseOffset: index * 1.7 };
 }
 
-function officeTargetForPhase(phase: Phase, tool: string | null) {
-  const station = phase === "tool" && tool ? TOOL_STATION[tool] ?? null : null;
-  if (station) return { x: STATION_X[station], z: STATION_VISIT_Z, station };
-  return { x: ASSISTANT_HOME.x, z: ASSISTANT_HOME.z, station: null as StationKey | null };
+function Shelf({ x, y, width = 90 }: Point & { width?: number }) {
+  return (
+    <g>
+      <rect className="shelf" x={x} y={y} width={width} height={44} />
+      <line className="shelf-line" x1={x} y1={y + 15} x2={x + width} y2={y + 15} />
+      <line className="shelf-line" x1={x} y1={y + 30} x2={x + width} y2={y + 30} />
+      <rect className="shelf-item" x={x + 6} y={y + 3} width={8} height={10} />
+      <rect className="shelf-item" x={x + 20} y={y + 4} width={6} height={9} />
+      <rect className="shelf-item" x={x + width - 16} y={y + 18} width={9} height={10} />
+      <rect className="shelf-item" x={x + 12} y={y + 33} width={7} height={9} />
+    </g>
+  );
 }
 
-type OfficeSceneState = {
-  renderer: THREE.WebGLRenderer;
-  resizeObserver: ResizeObserver;
-  rafId: number;
-  reducedMotion: boolean;
-  renderStatic: () => void;
+function Plant({ x, y }: Point) {
+  return (
+    <g>
+      <path className="plant-leaf" d={`M${x},${y} q-10,-18 -2,-24 q6,10 2,24 Z`} />
+      <path className="plant-leaf" d={`M${x},${y} q10,-20 3,-26 q-7,10 -3,26 Z`} />
+      <path className="plant-leaf" d={`M${x},${y} q0,-22 0,-28 q4,12 0,28 Z`} />
+      <rect className="plant-pot" x={x - 8} y={y} width={16} height={12} rx={2} />
+    </g>
+  );
+}
+
+function WaterCooler({ x, y }: Point) {
+  return (
+    <g>
+      <rect className="cooler-base" x={x - 8} y={y + 20} width={16} height={8} rx={1} />
+      <rect className="cooler-body" x={x - 7} y={y - 6} width={14} height={26} rx={2} />
+      <rect className="cooler-jug" x={x - 6} y={y - 18} width={12} height={14} rx={5} />
+    </g>
+  );
+}
+
+function Printer({ x, y }: Point) {
+  return (
+    <g>
+      <rect className="printer-body" x={x - 16} y={y - 10} width={32} height={22} rx={3} />
+      <rect className="printer-tray" x={x - 12} y={y - 16} width={24} height={8} rx={1} />
+      <rect className="printer-paper" x={x - 8} y={y - 19} width={16} height={5} rx={1} />
+      <rect className="printer-light" x={x + 6} y={y - 3} width={4} height={3} rx={1} />
+    </g>
+  );
+}
+
+function Rug({ x, y, width, height }: Point & { width: number; height: number }) {
+  return (
+    <g>
+      <rect className="rug" x={x} y={y} width={width} height={height} rx={10} />
+      <rect className="rug-inner" x={x + 8} y={y + 8} width={width - 16} height={height - 16} rx={8} />
+    </g>
+  );
+}
+
+function Poster({ x, y }: Point) {
+  return (
+    <g>
+      <rect className="poster" x={x} y={y} width={22} height={16} rx={1} />
+      <line className="poster-line" x1={x + 4} y1={y + 5} x2={x + 18} y2={y + 5} />
+      <line className="poster-line" x1={x + 4} y1={y + 9} x2={x + 14} y2={y + 9} />
+    </g>
+  );
+}
+
+function Clock({ x, y }: Point) {
+  return (
+    <g>
+      <circle className="clock-face" cx={x} cy={y} r={9} />
+      <line className="clock-hand" x1={x} y1={y} x2={x} y2={y - 5} />
+      <line className="clock-hand" x1={x} y1={y} x2={x + 4} y2={y} />
+    </g>
+  );
+}
+
+function Hair({ style, color }: { style: HairStyle; color: string }) {
+  switch (style) {
+    case "cap":
+      return <path className="hair" d="M -11,-24 A 11,11 0 0 1 11,-24 Z" fill={color} />;
+    case "spiky":
+      return (
+        <g className="hair" fill={color}>
+          <path d="M -11,-24 A 11,11 0 0 1 11,-24 Z" />
+          <polygon points="-9,-24 -5,-34 -2,-24" />
+          <polygon points="-3,-25 1,-36 4,-25" />
+          <polygon points="3,-24 7,-33 9,-24" />
+        </g>
+      );
+    case "ponytail":
+      return (
+        <g className="hair" fill={color}>
+          <path d="M -11,-24 A 11,11 0 0 1 11,-24 Z" />
+          <path d="M 9,-23 q 9,3 6,15 q -6,-2 -8,-9 Z" />
+        </g>
+      );
+    case "fringe":
+      return (
+        <g className="hair" fill={color}>
+          <path d="M -11,-22 A 11,13 0 0 1 11,-22 Z" />
+          <rect x={-11} y={-24} width={22} height={6} rx={2} />
+        </g>
+      );
+    default:
+      return null;
+  }
+}
+
+function PersonRig({
+  shirt,
+  skin,
+  hair,
+  hairStyle,
+  pants,
+}: {
+  shirt: string;
+  skin: string;
+  hair: string;
+  hairStyle: HairStyle;
+  pants: string;
+}) {
+  return (
+    <>
+      <ellipse className="shadow" cx={0} cy={30} rx={15} ry={4} />
+      <rect className="leg leg-left" x={-9} y={12} width={7} height={16} rx={2} fill={pants} />
+      <rect className="leg leg-right" x={2} y={12} width={7} height={16} rx={2} fill={pants} />
+      <rect className="foot foot-left" x={-10} y={26} width={8} height={4} rx={1} />
+      <rect className="foot foot-right" x={2} y={26} width={8} height={4} rx={1} />
+      <rect className="torso" x={-11} y={-8} width={22} height={20} rx={5} fill={shirt} />
+      <g className="arm arm-left">
+        <rect className="sleeve" x={-17} y={-6} width={6} height={9} rx={2} fill={shirt} />
+        <rect className="hand" x={-17} y={2} width={6} height={10} rx={3} fill={skin} />
+      </g>
+      <g className="arm arm-right">
+        <rect className="sleeve" x={11} y={-6} width={6} height={9} rx={2} fill={shirt} />
+        <rect className="hand" x={11} y={2} width={6} height={10} rx={3} fill={skin} />
+      </g>
+      <rect className="neck" x={-3} y={-14} width={6} height={7} fill={skin} />
+      <circle className="head" cx={0} cy={-24} r={11} fill={skin} />
+      <Hair style={hairStyle} color={hair} />
+      <circle className="eye" cx={-3.5} cy={-23} r={1.3} />
+      <circle className="eye" cx={3.5} cy={-23} r={1.3} />
+    </>
+  );
+}
+
+// Room layout: 4 equal rooms in a row, each divided by a wall with a door
+// gap between y=75 and y=145 — that same open band is reused as the aisle
+// the assistant walks along, so a straight horizontal move never clips a wall.
+const ROOM_BOUNDS: Record<StationKey, { start: number; end: number }> = {
+  ledger: { start: 10, end: 202 },
+  balance: { start: 208, end: 400 },
+  payments: { start: 406, end: 598 },
+  reports: { start: 604, end: 790 },
+};
+const DIVIDER_XS = [202, 400, 598];
+
+const WORKER_DESK: Record<StationKey, Point> = {
+  ledger: { x: 90, y: 110 },
+  balance: { x: 288, y: 110 },
+  payments: { x: 486, y: 110 },
+  reports: { x: 675, y: 110 },
 };
 
-function OfficeScene3D({ phase, tool }: { phase: Phase; tool: string | null }) {
-  const mountRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const phaseRef = useRef(phase);
-  const toolRef = useRef(tool);
-  const stateRef = useRef<OfficeSceneState | null>(null);
+const STATION_VISIT: Record<StationKey, Point> = {
+  ledger: { x: 155, y: 110 },
+  balance: { x: 353, y: 110 },
+  payments: { x: 551, y: 110 },
+  reports: { x: 735, y: 110 },
+};
 
+const ASSISTANT_HOME_2D: Point = { x: 403, y: 110 };
+
+const WORKER_LOOKS: Record<StationKey, { skin: string; hair: string; hairStyle: HairStyle; pants: string }> = {
+  ledger: { skin: "#e8b98c", hair: "#4a3222", hairStyle: "cap", pants: "#34394a" },
+  balance: { skin: "#d9a066", hair: "#1f1f1f", hairStyle: "spiky", pants: "#3a4152" },
+  payments: { skin: "#f0c9a0", hair: "#d4b483", hairStyle: "fringe", pants: "#3a4152" },
+  reports: { skin: "#c98a58", hair: "#7a4a2b", hairStyle: "ponytail", pants: "#33394a" },
+};
+
+const ASSISTANT_LOOK = { shirt: "#4fd6c8", skin: "#e3ac7c", hair: "#20242e", hairStyle: "cap" as HairStyle, pants: "#232838" };
+
+function toolBubbleText(tool: string | null): string {
+  if (!tool) return "Working…";
+  return TOOLS.find((t) => t.key === tool)?.activeLabel ?? "Working…";
+}
+
+function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }) {
+  const targetStation = phase === "tool" && tool ? TOOL_STATION[tool] ?? null : null;
+  const targetPos = targetStation ? STATION_VISIT[targetStation] : ASSISTANT_HOME_2D;
+  const targetKey = targetStation ?? "home";
+
+  const [moving, setMoving] = useState(false);
+  const [facingLeft, setFacingLeft] = useState(false);
+  const prevKeyRef = useRef(targetKey);
+  const prevXRef = useRef(targetPos.x);
+  const isFirstRender = useRef(true);
+
+  // Driven by a timer rather than the transitionend event: if the target flips
+  // again before the walk finishes (e.g. a fast tool call), transitionend may
+  // never fire for the interrupted transition and would leave the character
+  // stuck mid-stride. A timer restarted on every change always settles.
   useEffect(() => {
-    phaseRef.current = phase;
-    toolRef.current = tool;
-    if (stateRef.current?.reducedMotion) stateRef.current.renderStatic();
-  }, [phase, tool]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    const container = mountRef.current;
-    if (!canvas || !container) return;
-
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-    const scene = new THREE.Scene();
-
-    const frustumSize = 7.5;
-    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
-    const baseCameraX = 6.4;
-    camera.position.set(baseCameraX, 5.3, 6.4);
-    camera.lookAt(0, 0.45, 0);
-
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
-    renderer.setClearColor(0x000000, 0);
-
-    scene.add(new THREE.AmbientLight(0xffffff, 0.62));
-    const keyLight = new THREE.DirectionalLight(0xffffff, 0.55);
-    keyLight.position.set(5, 8, 4);
-    scene.add(keyLight);
-    const rimLight = new THREE.DirectionalLight(0x8f9dff, 0.28);
-    rimLight.position.set(-4, 3, -6);
-    scene.add(rimLight);
-
-    const floorTexture = makeGridTexture();
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(13, 7),
-      new THREE.MeshStandardMaterial({ color: 0x161a24, roughness: 0.95, map: floorTexture })
-    );
-    floor.rotation.x = -Math.PI / 2;
-    scene.add(floor);
-
-    const radialTex = makeGlowTexture([
-      [0, "rgba(255,255,255,0.9)"],
-      [0.5, "rgba(255,255,255,0.35)"],
-      [1, "rgba(255,255,255,0)"],
-    ]);
-
-    const stations = STATION_ORDER.map((key, i) => buildStation(key, radialTex, i));
-    for (const s of stations) scene.add(s.group);
-
-    const assistant = buildPersonRig(0x4fd6c8);
-    assistant.root.position.set(ASSISTANT_HOME.x, 0, ASSISTANT_HOME.z);
-    scene.add(assistant.root);
-
-    const spotMat = new THREE.MeshBasicMaterial({
-      map: radialTex,
-      color: 0x4fd6c8,
-      transparent: true,
-      opacity: 0.28,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const spot = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.1), spotMat);
-    spot.rotation.x = -Math.PI / 2;
-    spot.position.set(ASSISTANT_HOME.x, 0.015, ASSISTANT_HOME.z);
-    scene.add(spot);
-
-    function resize() {
-      const w = container!.clientWidth;
-      const h = container!.clientHeight;
-      if (w === 0 || h === 0) return;
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      renderer.setSize(w, h, false);
-      const aspect = w / h;
-      camera.left = (-frustumSize * aspect) / 2;
-      camera.right = (frustumSize * aspect) / 2;
-      camera.top = frustumSize / 2;
-      camera.bottom = -frustumSize / 2;
-      camera.updateProjectionMatrix();
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      prevKeyRef.current = targetKey;
+      prevXRef.current = targetPos.x;
+      return;
     }
-    resize();
-    const resizeObserver = new ResizeObserver(resize);
-    resizeObserver.observe(container);
+    if (prevKeyRef.current === targetKey) return;
+    setFacingLeft(targetPos.x < prevXRef.current);
+    prevKeyRef.current = targetKey;
+    prevXRef.current = targetPos.x;
+    setMoving(true);
+    const timer = setTimeout(() => setMoving(false), WALK_DURATION_MS);
+    return () => clearTimeout(timer);
+  }, [targetKey, targetPos.x]);
 
-    const charPos = { x: ASSISTANT_HOME.x, z: ASSISTANT_HOME.z };
-    let facing = Math.PI;
-    let walkClock = 0;
-
-    function renderStatic() {
-      const target = officeTargetForPhase(phaseRef.current, toolRef.current);
-      charPos.x = target.x;
-      charPos.z = target.z;
-      assistant.root.position.set(charPos.x, 0, charPos.z);
-      spot.position.set(charPos.x, 0.015, charPos.z);
-      for (const s of stations) {
-        const isActive = target.station === s.key;
-        s.screenMat.emissiveIntensity = isActive ? 1.1 : 0.35;
-        s.padMat.opacity = isActive ? 0.4 : 0.14;
-      }
-      renderer.render(scene, camera);
-    }
-
-    let rafId = 0;
-    if (reducedMotion) {
-      renderStatic();
-    } else {
-      let lastTime = performance.now();
-      const lerp = (a: number, b: number, f: number) => a + (b - a) * f;
-
-      const animate = (time: number) => {
-        const dt = Math.min(time - lastTime, 100);
-        lastTime = time;
-        const dtSec = dt / 1000;
-
-        const target = officeTargetForPhase(phaseRef.current, toolRef.current);
-        const dx = target.x - charPos.x;
-        const dz = target.z - charPos.z;
-        const dist = Math.hypot(dx, dz);
-        const walking = dist > 0.04;
-
-        if (walking) {
-          const step = Math.min(dist, 3.4 * dtSec);
-          charPos.x += (dx / dist) * step;
-          charPos.z += (dz / dist) * step;
-          const targetFacing = Math.atan2(dx, dz);
-          let deltaAngle = targetFacing - facing;
-          deltaAngle = Math.atan2(Math.sin(deltaAngle), Math.cos(deltaAngle));
-          facing += deltaAngle * Math.min(1, dtSec * 8);
-          walkClock += dtSec * 9;
-        } else {
-          walkClock += dtSec * 6;
-        }
-
-        assistant.root.position.set(charPos.x, assistant.root.position.y, charPos.z);
-        assistant.root.rotation.y = facing;
-
-        if (walking) {
-          const swing = Math.sin(walkClock) * 0.55;
-          assistant.legL.rotation.x = swing;
-          assistant.legR.rotation.x = -swing;
-          assistant.armL.rotation.x = -swing * 0.8;
-          assistant.armR.rotation.x = swing * 0.8;
-          assistant.root.position.y = Math.abs(Math.sin(walkClock)) * 0.05;
-        } else if (target.station) {
-          const type = Math.sin(walkClock * 2.4) * 0.16;
-          assistant.armL.rotation.x = lerp(assistant.armL.rotation.x, type, 0.25);
-          assistant.armR.rotation.x = lerp(assistant.armR.rotation.x, -type, 0.25);
-          assistant.legL.rotation.x = lerp(assistant.legL.rotation.x, 0, 0.2);
-          assistant.legR.rotation.x = lerp(assistant.legR.rotation.x, 0, 0.2);
-          assistant.root.position.y = lerp(assistant.root.position.y, 0, 0.2);
-        } else {
-          const breathe = Math.sin(walkClock * 0.6) * 0.02;
-          assistant.head.position.y = 1.0 + breathe;
-          assistant.legL.rotation.x = lerp(assistant.legL.rotation.x, 0, 0.2);
-          assistant.legR.rotation.x = lerp(assistant.legR.rotation.x, 0, 0.2);
-          assistant.armL.rotation.x = lerp(assistant.armL.rotation.x, 0, 0.2);
-          assistant.armR.rotation.x = lerp(assistant.armR.rotation.x, 0, 0.2);
-          assistant.root.position.y = lerp(assistant.root.position.y, 0, 0.2);
-        }
-
-        spot.position.set(charPos.x, 0.015, charPos.z);
-        spotMat.opacity = 0.26 + Math.sin(time / 600) * 0.06;
-
-        for (const s of stations) {
-          const isActive = target.station === s.key;
-          s.screenMat.emissiveIntensity = lerp(s.screenMat.emissiveIntensity, isActive ? 1.2 : 0.35, 0.08);
-          const targetOpacity = isActive ? 0.4 + Math.sin(time / 400) * 0.08 : 0.14;
-          s.padMat.opacity = lerp(s.padMat.opacity, targetOpacity, 0.08);
-          s.worker.root.position.y = Math.sin(time / 900 + s.phaseOffset) * 0.012;
-        }
-
-        camera.position.x = baseCameraX + Math.sin(time / 7000) * 0.25;
-        camera.lookAt(0, 0.45, 0);
-
-        renderer.render(scene, camera);
-        rafId = requestAnimationFrame(animate);
-      };
-      rafId = requestAnimationFrame(animate);
-    }
-
-    stateRef.current = { renderer, resizeObserver, rafId, reducedMotion, renderStatic };
-
-    return () => {
-      cancelAnimationFrame(rafId);
-      resizeObserver.disconnect();
-      floorTexture.dispose();
-      radialTex.dispose();
-      scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
-          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-          else obj.material.dispose();
-        }
-      });
-      renderer.dispose();
-      stateRef.current = null;
-    };
-  }, []);
+  const showBubble = moving || Boolean(targetStation);
+  const bubbleText = toolBubbleText(tool);
+  const pose = moving ? "walking" : targetStation ? "working" : "idle";
 
   return (
-    <div className="office3d-panel">
-      <div ref={mountRef} className="office3d-wrap">
-        <canvas ref={canvasRef} />
-      </div>
-      <div className="office3d-legend">
+    <div className="office-scene">
+      <svg viewBox="0 0 800 400" preserveAspectRatio="xMidYMid meet">
+        <defs>
+          <pattern id="floor-tiles" width={24} height={24} patternUnits="userSpaceOnUse">
+            <path className="tile-line" d="M 24 0 L 0 0 0 24" />
+          </pattern>
+        </defs>
+
+        <rect className="room-fill" x={10} y={10} width={780} height={380} rx={6} />
+        <rect x={10} y={10} width={780} height={380} rx={6} fill="url(#floor-tiles)" />
+
+        <Rug x={16} y={296} width={140} height={84} />
+
+        {/* dividing walls, each with a door gap between y=75 and y=145 */}
+        {DIVIDER_XS.map((x) => (
+          <g key={x}>
+            <rect className="wall" x={x} y={10} width={6} height={65} />
+            <rect className="wall" x={x} y={145} width={6} height={245} />
+          </g>
+        ))}
+        <rect className="wall-outer" x={10} y={10} width={780} height={380} rx={6} />
+
+        {STATION_ORDER.map((key) => (
+          <text
+            key={key}
+            className="room-label"
+            x={(ROOM_BOUNDS[key].start + ROOM_BOUNDS[key].end) / 2}
+            y={24}
+            textAnchor="middle"
+          >
+            {STATION_META[key].label.toUpperCase()}
+          </text>
+        ))}
+
+        {/* ledger room: directory & roster */}
+        <Poster x={30} y={40} />
+        <Shelf x={40} y={205} width={110} />
+        <Plant x={175} y={330} />
+
+        {/* balance room: filed records */}
+        <FilingCabinet x={230} y={45} />
+        <FilingCabinet x={290} y={45} highlight />
+        <Clock x={370} y={26} />
+        <Plant x={355} y={330} />
+
+        {/* payments room: transactions */}
+        <Poster x={420} y={40} />
+        <Printer x={430} y={235} />
+        <WaterCooler x={565} y={330} />
+
+        {/* reports room: analytics */}
+        <Poster x={620} y={40} />
+        <Shelf x={615} y={210} width={130} />
+        <Plant x={760} y={65} />
+        <Plant x={760} y={330} />
+
+        {/* desks + chairs (drawn before workers so workers sit "in front") */}
+        {STATION_ORDER.map((key) => (
+          <g key={key}>
+            <Desk x={WORKER_DESK[key].x} y={WORKER_DESK[key].y} screenColor={STATION_META[key].hex} />
+            <Chair x={WORKER_DESK[key].x} y={WORKER_DESK[key].y} />
+          </g>
+        ))}
+
+        {/* seated workers, one per station, always at their desk */}
+        {STATION_ORDER.map((key) => {
+          const look = WORKER_LOOKS[key];
+          const pos = WORKER_DESK[key];
+          return (
+            <g
+              key={key}
+              className="pixel-char sitting"
+              style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}
+            >
+              <g className="rig">
+                <PersonRig shirt={STATION_META[key].hex} skin={look.skin} hair={look.hair} hairStyle={look.hairStyle} pants={look.pants} />
+              </g>
+            </g>
+          );
+        })}
+
+        {/* the roaming assistant */}
+        <g>
+          <g
+            className={`pixel-char ${pose}`}
+            style={{ transform: `translate(${targetPos.x}px, ${targetPos.y}px)` }}
+          >
+            <g className="facing" style={{ transform: facingLeft ? "scaleX(-1)" : "scaleX(1)" }}>
+              <g className="rig">
+                <PersonRig
+                  shirt={ASSISTANT_LOOK.shirt}
+                  skin={ASSISTANT_LOOK.skin}
+                  hair={ASSISTANT_LOOK.hair}
+                  hairStyle={ASSISTANT_LOOK.hairStyle}
+                  pants={ASSISTANT_LOOK.pants}
+                />
+              </g>
+            </g>
+          </g>
+
+          {showBubble && (
+            <g className="speech-bubble" transform={`translate(${targetPos.x}, ${targetPos.y - 50})`}>
+              <rect x={-62} y={-24} width={124} height={22} rx={6} />
+              <polygon points="-6,-2 6,-2 0,6" />
+              <text x={0} y={-9} textAnchor="middle">
+                {bubbleText}
+              </text>
+            </g>
+          )}
+        </g>
+      </svg>
+
+      <div className="office-legend">
         {STATION_ORDER.map((key) => {
           const meta = STATION_META[key];
-          const isActive = phase === "tool" && tool ? TOOL_STATION[tool] === key : false;
+          const isActive = targetStation === key;
           return (
             <span key={key} className={`legend-item${isActive ? " active" : ""}`}>
               <span className="legend-dot" style={{ background: meta.hex, color: meta.hex }} />
@@ -1132,7 +1110,7 @@ export default function Home() {
           </span>
         </div>
         <SystemOrb phase={phase} tool={activeTool} />
-        <OfficeScene3D phase={phase} tool={activeTool} />
+        <PixelOfficeScene phase={phase} tool={activeTool} />
       </div>
 
       <div className="layout">

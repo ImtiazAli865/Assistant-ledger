@@ -233,35 +233,6 @@ h1 {
   justify-content: center;
 }
 
-/* 3D office scene (WebGL/Three.js low-poly isometric room) */
-
-.office3d-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-}
-
-.office3d-wrap {
-  position: relative;
-  width: 100%;
-  height: 260px;
-}
-
-.office3d-wrap canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.office3d-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.1rem;
-  justify-content: center;
-  padding-top: 0.5rem;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
-}
-
 .legend-item {
   display: flex;
   align-items: center;
@@ -290,6 +261,14 @@ h1 {
   transform: scale(1.25);
 }
 
+.office-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.1rem;
+  justify-content: center;
+  padding-top: 0.6rem;
+}
+
 .orb-canvas-wrap {
   position: relative;
   width: 100%;
@@ -304,18 +283,22 @@ h1 {
 
 .status-label-html {
   position: absolute;
-  bottom: 6px;
+  top: 8px;
   left: 50%;
   transform: translateX(-50%);
-  font-size: 10px;
+  font-size: 13px;
+  font-weight: 700;
   font-family: Arial, Helvetica, sans-serif;
-  letter-spacing: 0.5px;
-  color: #7b869e;
+  letter-spacing: 1.4px;
+  color: #d7dded;
   white-space: nowrap;
+  text-shadow: 0 0 6px rgba(198, 206, 224, 0.4);
+  z-index: 1;
 }
 
 .status-label-html.active {
-  color: #c6cee0;
+  color: #f2fffb;
+  text-shadow: 0 0 10px rgba(79, 214, 200, 0.75), 0 0 22px rgba(143, 123, 245, 0.45);
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -325,6 +308,20 @@ h1 {
 
   .status-label-html {
     transition: color 0.4s ease;
+  }
+
+  .status-label-html.active {
+    animation: label-bloom 1.7s ease-in-out infinite;
+  }
+
+  @keyframes label-bloom {
+    0%,
+    100% {
+      text-shadow: 0 0 6px rgba(79, 214, 200, 0.55), 0 0 14px rgba(79, 214, 200, 0.3);
+    }
+    50% {
+      text-shadow: 0 0 14px rgba(79, 214, 200, 0.95), 0 0 30px rgba(143, 123, 245, 0.65);
+    }
   }
 
   .tool-pulse.visible {
@@ -564,5 +561,384 @@ h1 {
   .status-dot,
   .footer-pulse.active {
     animation: none;
+  }
+}
+
+/* Pixel-art office scene (SVG, top-down game-map style) */
+
+.office-scene {
+  position: relative;
+  width: 100%;
+  height: 400px;
+  border: 1px solid #4b5262;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #1c2029;
+}
+
+.office-scene svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.room-fill {
+  fill: #2c3140;
+}
+
+.tile-line {
+  fill: none;
+  stroke: #aab4c4;
+  stroke-opacity: 0.1;
+  stroke-width: 1;
+}
+
+.wall {
+  fill: #6b7694;
+  stroke: #3a4152;
+  stroke-width: 1;
+}
+
+.wall-outer {
+  fill: none;
+  stroke: #6b7694;
+  stroke-width: 6;
+}
+
+.room-label {
+  fill: #7b869e;
+  font-size: 11px;
+  font-family: Arial, Helvetica, sans-serif;
+  letter-spacing: 0.5px;
+}
+
+/* Desks */
+
+.desk-top {
+  fill: #3d4a63;
+  stroke: #232838;
+  stroke-width: 1;
+}
+
+.desk-leg {
+  fill: #232838;
+}
+
+.monitor-frame {
+  fill: #171a21;
+}
+
+.chair {
+  fill: #414b60;
+  stroke: #232838;
+  stroke-width: 1;
+}
+
+.papers {
+  fill: #e8e4da;
+  stroke: #c9c4b6;
+  stroke-width: 0.5;
+}
+
+.papers-2 {
+  fill: #d3cdbb;
+  stroke: #c9c4b6;
+  stroke-width: 0.5;
+}
+
+.mug-body {
+  fill: #d9605a;
+}
+
+.mug-handle {
+  fill: none;
+  stroke: #d9605a;
+  stroke-width: 2;
+}
+
+/* Filing cabinets */
+
+.cabinet-body {
+  fill: #525d75;
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.cabinet-highlight {
+  fill: #5c6a8a;
+  stroke: #7b869e;
+}
+
+.cabinet-drawer-line {
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.cabinet-handle {
+  fill: #c7ccd6;
+}
+
+/* Shelves */
+
+.shelf {
+  fill: #464f63;
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.shelf-line {
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.shelf-item {
+  fill: #7b869e;
+}
+
+/* Plants + water cooler */
+
+.plant-pot {
+  fill: #6b4a34;
+}
+
+.plant-leaf {
+  fill: #4c8c5c;
+}
+
+.cooler-body {
+  fill: #7fa8c9;
+}
+
+.cooler-base {
+  fill: #4c6f8c;
+}
+
+/* Printer */
+
+.printer-body {
+  fill: #4a5268;
+  stroke: #2f3546;
+  stroke-width: 1;
+}
+
+.printer-tray {
+  fill: #38404f;
+}
+
+.printer-paper {
+  fill: #e8e4da;
+}
+
+.printer-light {
+  fill: #5fd67a;
+}
+
+/* Rug */
+
+.rug {
+  fill: #4a5568;
+  opacity: 0.45;
+}
+
+.rug-inner {
+  fill: none;
+  stroke: #6b7694;
+  stroke-width: 1.5;
+  opacity: 0.5;
+}
+
+/* Wall posters + clock */
+
+.poster {
+  fill: #3a4152;
+  stroke: #7b869e;
+  stroke-width: 1;
+}
+
+.poster-line {
+  stroke: #7b869e;
+  stroke-width: 1.5;
+}
+
+.clock-face {
+  fill: #3a4152;
+  stroke: #7b869e;
+  stroke-width: 1.5;
+}
+
+.clock-hand {
+  stroke: #c6cee0;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.cooler-jug {
+  fill: #bfe0f2;
+  opacity: 0.85;
+}
+
+/* Speech bubble */
+
+.speech-bubble rect {
+  fill: #f7f7f2;
+  stroke: #333;
+  stroke-width: 1;
+}
+
+.speech-bubble polygon {
+  fill: #f7f7f2;
+  stroke: #333;
+  stroke-width: 1;
+}
+
+.speech-bubble text {
+  fill: #222;
+  font-size: 9px;
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+/* Character */
+
+.pixel-char {
+  transition: transform 0.9s ease-in-out;
+}
+
+.pixel-char .facing {
+  transition: transform 0.15s linear;
+}
+
+.pixel-char .shadow {
+  fill: #000;
+  opacity: 0.28;
+}
+
+.pixel-char .foot {
+  fill: #20232b;
+}
+
+.pixel-char .eye {
+  fill: #20232b;
+}
+
+/* Sitting at the desk: legs and feet tucked under it, small typing bob */
+
+.pixel-char.sitting .leg,
+.pixel-char.sitting .foot {
+  opacity: 0;
+}
+
+.pixel-char.sitting .arm {
+  animation: type-bob 0.5s steps(2, jump-none) infinite alternate;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+/* Standing by (the roaming assistant, idle at home): a slow, subtle breathe */
+
+.pixel-char.idle .torso {
+  animation: idle-breathe 2.4s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: bottom center;
+}
+
+@keyframes idle-breathe {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(1.03);
+  }
+}
+
+/* Walking between rooms: legs and arms swing */
+
+.pixel-char.walking .leg-left {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .leg-right {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite reverse;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .arm-left {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite reverse;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .arm-right {
+  animation: leg-swing 0.28s steps(2, jump-none) infinite;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+.pixel-char.walking .rig {
+  animation: bob 0.28s steps(2, jump-none) infinite;
+}
+
+@keyframes type-bob {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(1px);
+  }
+}
+
+@keyframes leg-swing {
+  0% {
+    transform: translateX(-2px);
+  }
+  100% {
+    transform: translateX(2px);
+  }
+}
+
+@keyframes bob {
+  0% {
+    transform: translateY(0);
+  }
+  100% {
+    transform: translateY(-1px);
+  }
+}
+
+/* Standing at a desk, working: arms reach for the keyboard/drawer */
+
+.pixel-char.working .arm-left,
+.pixel-char.working .arm-right {
+  animation: reach 0.6s steps(2, jump-none) infinite alternate;
+  transform-box: fill-box;
+  transform-origin: top center;
+}
+
+@keyframes reach {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(-2px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pixel-char,
+  .pixel-char .facing,
+  .pixel-char.sitting .arm,
+  .pixel-char.idle .torso,
+  .pixel-char.walking .leg-left,
+  .pixel-char.walking .leg-right,
+  .pixel-char.walking .arm-left,
+  .pixel-char.walking .arm-right,
+  .pixel-char.walking .rig,
+  .pixel-char.working .arm-left,
+  .pixel-char.working .arm-right {
+    animation: none;
+    transition: none;
   }
 }
