@@ -70,6 +70,76 @@ function getMicSupportedServerSnapshot(): boolean {
   return false;
 }
 
+function getTtsSupportedSnapshot(): boolean {
+  return typeof window !== "undefined" && "speechSynthesis" in window;
+}
+function getTtsSupportedServerSnapshot(): boolean {
+  return false;
+}
+
+// Persisted voice-output toggle, exposed as an external store (rather than
+// useState+useEffect) so reading it back on mount never needs an
+// effect-driven setState — useSyncExternalStore's getServerSnapshot keeps
+// the first client paint matching SSR, then the real localStorage value
+// takes over immediately after.
+const VOICE_ENABLED_KEY = "ledgerflow-voice-enabled";
+let voiceEnabledListeners: Array<() => void> = [];
+let voiceEnabledCache: boolean | null = null;
+
+function getVoiceEnabledSnapshot(): boolean {
+  if (voiceEnabledCache === null) {
+    const saved = window.localStorage.getItem(VOICE_ENABLED_KEY);
+    voiceEnabledCache = saved === null ? true : saved === "1";
+  }
+  return voiceEnabledCache;
+}
+function getVoiceEnabledServerSnapshot(): boolean {
+  return true;
+}
+function subscribeVoiceEnabled(listener: () => void): () => void {
+  voiceEnabledListeners.push(listener);
+  return () => {
+    voiceEnabledListeners = voiceEnabledListeners.filter((l) => l !== listener);
+  };
+}
+function setVoiceEnabledPersisted(value: boolean) {
+  voiceEnabledCache = value;
+  window.localStorage.setItem(VOICE_ENABLED_KEY, value ? "1" : "0");
+  for (const listener of voiceEnabledListeners) listener();
+}
+
+// Preferred spoken-voice languages in priority order — Urdu first, then Hindi,
+// then Indian English as the most likely fallback to still sound natural.
+const PREFERRED_SPEECH_LANGS = ["ur-PK", "hi-IN", "en-IN"];
+
+function loadSpeechVoices(): Promise<SpeechSynthesisVoice[]> {
+  return new Promise((resolve) => {
+    const existing = window.speechSynthesis.getVoices();
+    if (existing.length > 0) {
+      resolve(existing);
+      return;
+    }
+    const handleVoicesChanged = () => {
+      window.speechSynthesis.removeEventListener("voiceschanged", handleVoicesChanged);
+      resolve(window.speechSynthesis.getVoices());
+    };
+    window.speechSynthesis.addEventListener("voiceschanged", handleVoicesChanged);
+  });
+}
+
+function pickSpeechVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  for (const lang of PREFERRED_SPEECH_LANGS) {
+    const exact = voices.find((v) => v.lang?.toLowerCase() === lang.toLowerCase());
+    if (exact) return exact;
+  }
+  for (const lang of PREFERRED_SPEECH_LANGS) {
+    const prefix = lang.split("-")[0].toLowerCase();
+    const partial = voices.find((v) => v.lang?.toLowerCase().startsWith(prefix));
+    if (partial) return partial;
+  }
+  return voices[0] ?? null;
+}
+
 type ToolKey =
   | "list_workers"
   | "get_balance"
@@ -152,6 +222,33 @@ function IconMic() {
   );
 }
 
+function IconSpeaker() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M3 7.5h3l4.5-4v13l-4.5-4H3v-5Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+      <path d="M13.2 6.5a4.8 4.8 0 0 1 0 7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M15.5 4.2a8.2 8.2 0 0 1 0 11.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconSpeakerOff() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M3 7.5h3l4.5-4v13l-4.5-4H3v-5Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+      <path d="M13 7.5l4.5 5M17.5 7.5 13 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconStop() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <rect x={4.5} y={4.5} width={11} height={11} rx={2} fill="currentColor" />
+    </svg>
+  );
+}
+
 // The four "stations" the office and the orb hub both organize around. Every
 // ledger tool maps to exactly one, so the whole UI (tool cards, orb hub
 // lines, and the 3D office) shares a single color + label per station.
@@ -197,49 +294,6 @@ const PANEL_STATUS: Record<Phase, { label: string; note: string }> = {
   tool: { label: "Running", note: "Executing a ledger tool" },
   done: { label: "Done", note: "Response ready" },
 };
-
-function SystemPanel({ phase, tool }: { phase: Phase; tool: string | null }) {
-  const status = PANEL_STATUS[phase];
-
-  return (
-    <div className="system-panel">
-      <div className="panel-header">
-        <span className="panel-title">Live System Activity</span>
-        <span className={`panel-status status-${phase}`}>
-          <span className="status-dot" />
-          {status.label}
-        </span>
-      </div>
-
-      <div className="tool-grid">
-        {TOOLS.map(({ key, title, description, activeLabel, color, Icon }) => {
-          const isActive = phase === "tool" && tool === key;
-          return (
-            <div
-              key={key}
-              className={`tool-card${isActive ? " active" : ""}`}
-              style={{ "--accent": color } as React.CSSProperties}
-            >
-              <div className="tool-icon">
-                <Icon />
-              </div>
-              <div className="tool-info">
-                <div className="tool-title">{title}</div>
-                <div className="tool-desc">{isActive ? activeLabel : description}</div>
-              </div>
-              {isActive && <span className="tool-scan" />}
-            </div>
-          );
-        })}
-      </div>
-
-      <div className="panel-footer">
-        <span className={`footer-pulse${phase !== "idle" ? " active" : ""}`} />
-        <span className="footer-text">{status.note}</span>
-      </div>
-    </div>
-  );
-}
 
 // Symmetric "hub" wiring: two stations feed in from the left, two from the
 // right, both curving into the orb at vertical-center — so the orb reads as
@@ -361,8 +415,16 @@ type ThreeOrbState = {
   renderStatic: () => void;
 };
 
-function orbTargetsForPhase(phase: Phase, listening: boolean) {
-  const active = phase === "thinking" || phase === "tool" || listening;
+// Synthetic amplitude curve used to pulse the orb while TTS is speaking —
+// there's no real audio signal to sample there, so two out-of-phase sine
+// waves approximate the same lively, uneven pulse the mic-driven listening
+// state gets from micLevelRef.
+function speakingPulseLevel(timeMs: number): number {
+  return Math.min(1, 0.35 + 0.35 * Math.abs(Math.sin(timeMs / 130)) + 0.2 * Math.abs(Math.sin(timeMs / 310)));
+}
+
+function orbTargetsForPhase(phase: Phase, listening: boolean, speaking: boolean) {
+  const active = phase === "thinking" || phase === "tool" || listening || speaking;
   return {
     spread: active ? 1.34 : 1.0,
     brightness: active ? 1.0 : 0.58,
@@ -382,25 +444,29 @@ function orbTargetsForPhase(phase: Phase, listening: boolean) {
 function ThreeOrb({
   phase,
   listening,
+  speaking,
   micLevelRef,
 }: {
   phase: Phase;
   listening: boolean;
+  speaking: boolean;
   micLevelRef: React.RefObject<number>;
 }) {
   const mountRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const phaseRef = useRef(phase);
   const listeningRef = useRef(listening);
+  const speakingRef = useRef(speaking);
   const stateRef = useRef<ThreeOrbState | null>(null);
 
   useEffect(() => {
     phaseRef.current = phase;
     listeningRef.current = listening;
+    speakingRef.current = speaking;
     if (stateRef.current?.reducedMotion) {
       stateRef.current.renderStatic();
     }
-  }, [phase, listening]);
+  }, [phase, listening, speaking]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -554,7 +620,7 @@ function ThreeOrb({
     const baseCameraZ = camera.position.z;
 
     function renderStatic() {
-      const t = orbTargetsForPhase(phaseRef.current, listeningRef.current);
+      const t = orbTargetsForPhase(phaseRef.current, listeningRef.current, speakingRef.current);
       material.uniforms.uSpread.value = t.spread;
       material.uniforms.uBrightness.value = t.brightness;
       material.uniforms.uSizeScale.value = t.sizeScale;
@@ -578,17 +644,24 @@ function ThreeOrb({
       const animate = (time: number) => {
         const dt = Math.min(time - lastTime, 100);
         lastTime = time;
-        const t = orbTargetsForPhase(phaseRef.current, listeningRef.current);
+        const t = orbTargetsForPhase(phaseRef.current, listeningRef.current, speakingRef.current);
         // Frame-rate independent easing: converges toward the target smoothly
         // regardless of the interval between frames.
         const ease = 1 - Math.pow(0.001, dt / 1000);
 
         // While listening, live mic volume (0..1) drives spread/brightness on
         // top of the phase target — louder speech spreads/brightens the orb,
-        // silence settles it back toward the base "active" look.
-        const micLevel = listeningRef.current ? micLevelRef.current : 0;
-        const spreadTarget = listeningRef.current ? t.spread + micLevel * 0.55 : t.spread;
-        const brightnessTarget = listeningRef.current ? Math.min(1, t.brightness + micLevel * 0.5) : t.brightness;
+        // silence settles it back toward the base "active" look. While
+        // speaking, a synthetic pulse curve stands in for mic volume so the
+        // orb reacts the same way to the assistant's own voice.
+        const reactive = listeningRef.current || speakingRef.current;
+        const micLevel = listeningRef.current
+          ? micLevelRef.current
+          : speakingRef.current
+          ? speakingPulseLevel(time)
+          : 0;
+        const spreadTarget = reactive ? t.spread + micLevel * 0.55 : t.spread;
+        const brightnessTarget = reactive ? Math.min(1, t.brightness + micLevel * 0.5) : t.brightness;
 
         material.uniforms.uSpread.value = lerp(material.uniforms.uSpread.value, spreadTarget, ease);
         material.uniforms.uBrightness.value = lerp(material.uniforms.uBrightness.value, brightnessTarget, ease);
@@ -663,17 +736,19 @@ function SystemOrb({
   phase,
   tool,
   listening,
+  speaking,
   micLevelRef,
 }: {
   phase: Phase;
   tool: string | null;
   listening: boolean;
+  speaking: boolean;
   micLevelRef: React.RefObject<number>;
 }) {
-  const active = phase === "thinking" || phase === "tool" || listening;
+  const active = phase === "thinking" || phase === "tool" || listening || speaking;
   const toolActive = phase === "tool";
   const activeStation = toolActive && tool ? TOOL_STATION[tool] ?? null : null;
-  const statusLabel = listening ? "LISTENING" : active ? "THINKING" : "SYSTEM ACTIVE";
+  const statusLabel = speaking ? "SPEAKING" : listening ? "LISTENING" : active ? "THINKING" : "SYSTEM ACTIVE";
 
   return (
     <div className="system-orb">
@@ -704,7 +779,7 @@ function SystemOrb({
         </svg>
 
         <div className="orb-canvas-col">
-          <ThreeOrb phase={phase} listening={listening} micLevelRef={micLevelRef} />
+          <ThreeOrb phase={phase} listening={listening} speaking={speaking} micLevelRef={micLevelRef} />
           <div className={`status-label-html${active ? " active" : ""}`}>{statusLabel}</div>
         </div>
 
@@ -1159,12 +1234,28 @@ export default function Home() {
   const volumeRafRef = useRef<number | null>(null);
   const micLevelRef = useRef(0);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noSpeechTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const askRef = useRef<() => void>(() => {});
+
+  const [speaking, setSpeaking] = useState(false);
+  const voiceEnabled = useSyncExternalStore(
+    subscribeVoiceEnabled,
+    getVoiceEnabledSnapshot,
+    getVoiceEnabledServerSnapshot
+  );
+  const ttsSupported = useSyncExternalStore(subscribeNever, getTtsSupportedSnapshot, getTtsSupportedServerSnapshot);
+  // Whether the TTS "onend" handler should resume listening — turned off by
+  // the Stop button so an in-flight cancel() doesn't restart the mic.
+  const autoRestartRef = useRef(true);
 
   function stopListening() {
     if (silenceTimerRef.current !== null) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
+    }
+    if (noSpeechTimerRef.current !== null) {
+      clearTimeout(noSpeechTimerRef.current);
+      noSpeechTimerRef.current = null;
     }
     const recognition = recognitionRef.current;
     if (recognition) {
@@ -1198,12 +1289,15 @@ export default function Home() {
   // Cleanup on unmount only — refs stay current across renders, so the
   // closure captured at mount is enough to tear everything down safely.
   useEffect(() => {
-    return () => stopListening();
+    return () => {
+      stopListening();
+      window.speechSynthesis?.cancel();
+    };
   }, []);
 
   async function startListening() {
     const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor || listening) return;
+    if (!Ctor || listening || speaking) return;
     setMicError("");
 
     let stream: MediaStream;
@@ -1252,6 +1346,11 @@ export default function Home() {
     const AUTO_SUBMIT_SILENCE_MS = 1500;
 
     recognition.onresult = (event) => {
+      if (noSpeechTimerRef.current !== null) {
+        clearTimeout(noSpeechTimerRef.current);
+        noSpeechTimerRef.current = null;
+      }
+
       let combined = "";
       for (let i = 0; i < event.results.length; i++) {
         combined += event.results[i][0].transcript;
@@ -1281,6 +1380,11 @@ export default function Home() {
     recognitionRef.current = recognition;
     recognition.start();
     setListening(true);
+
+    const NO_SPEECH_TIMEOUT_MS = 8000;
+    noSpeechTimerRef.current = setTimeout(() => {
+      stopListening();
+    }, NO_SPEECH_TIMEOUT_MS);
   }
 
   function toggleListening() {
@@ -1288,6 +1392,57 @@ export default function Home() {
       stopListening();
     } else {
       startListening();
+    }
+  }
+
+  // Speaks `text` aloud via the Web Speech API, picking the best available
+  // Urdu/Hindi-accented voice. Stops the mic first so it can't hear itself,
+  // and — once the user hasn't hit Stop — resumes listening after speech ends
+  // so the conversation stays hands-free.
+  function speak(text: string) {
+    if (!ttsSupported || !voiceEnabled || !text.trim()) return;
+
+    stopListening();
+    window.speechSynthesis.cancel();
+    autoRestartRef.current = true;
+
+    loadSpeechVoices().then((voices) => {
+      const utterance = new SpeechSynthesisUtterance(text);
+      const voice = pickSpeechVoice(voices);
+      if (voice) {
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+      } else {
+        utterance.lang = "ur-PK";
+      }
+
+      utterance.onstart = () => setSpeaking(true);
+      utterance.onend = () => {
+        setSpeaking(false);
+        if (autoRestartRef.current && voiceEnabled && micSupported) {
+          startListening();
+        }
+      };
+      utterance.onerror = () => setSpeaking(false);
+
+      window.speechSynthesis.speak(utterance);
+    });
+  }
+
+  function stopAll() {
+    autoRestartRef.current = false;
+    window.speechSynthesis?.cancel();
+    setSpeaking(false);
+    stopListening();
+  }
+
+  function toggleVoiceEnabled() {
+    const next = !voiceEnabled;
+    setVoiceEnabledPersisted(next);
+    if (!next) {
+      autoRestartRef.current = false;
+      window.speechSynthesis?.cancel();
+      setSpeaking(false);
     }
   }
 
@@ -1345,6 +1500,7 @@ export default function Home() {
             setPhase("done");
           } else if (event.type === "answer") {
             setAnswer(event.text);
+            speak(event.text);
           } else if (event.type === "error") {
             setError(event.message);
           }
@@ -1363,24 +1519,22 @@ export default function Home() {
 
   return (
     <main className="container">
-      <h1>LedgerFlow Assistant</h1>
-      <p className="subtitle">Apne workers ke ledger se related sawal poochein.</p>
-
-      <div className="hero-panel">
-        <div className="panel-header">
-          <span className="panel-title">AI Assistant — Live Activity</span>
-          <span className={`panel-status status-${phase}`}>
-            <span className="status-dot" />
-            {PANEL_STATUS[phase].label}
-          </span>
-        </div>
-        <SystemOrb phase={phase} tool={activeTool} listening={listening} micLevelRef={micLevelRef} />
-        <PixelOfficeScene phase={phase} tool={activeTool} />
+      <div className="app-header">
+        <h1>LedgerFlow Assistant</h1>
+        <p className="subtitle">Apne workers ke ledger se related sawal poochein.</p>
       </div>
 
-      <div className="layout">
-        <div className="panel-col">
-          <SystemPanel phase={phase} tool={activeTool} />
+      <div className="main-layout">
+        <div className="scene-col">
+          <div className="panel-header">
+            <span className="panel-title">AI Assistant — Live Activity</span>
+            <span className={`panel-status status-${speaking ? "tool" : phase}`}>
+              <span className="status-dot" />
+              {speaking ? "Speaking" : PANEL_STATUS[phase].label}
+            </span>
+          </div>
+          <SystemOrb phase={phase} tool={activeTool} listening={listening} speaking={speaking} micLevelRef={micLevelRef} />
+          <PixelOfficeScene phase={phase} tool={activeTool} />
         </div>
 
         <div className="chat-col">
@@ -1404,6 +1558,28 @@ export default function Home() {
               >
                 <IconMic />
                 {listening && <span className="mic-pulse-dot" />}
+              </button>
+            )}
+            {ttsSupported && (
+              <button
+                type="button"
+                className={`speaker-button${voiceEnabled ? "" : " muted"}`}
+                onClick={toggleVoiceEnabled}
+                aria-label={voiceEnabled ? "Turn voice output off" : "Turn voice output on"}
+                title={voiceEnabled ? "Turn voice output off" : "Turn voice output on"}
+              >
+                {voiceEnabled ? <IconSpeaker /> : <IconSpeakerOff />}
+              </button>
+            )}
+            {(listening || speaking) && (
+              <button
+                type="button"
+                className="stop-button"
+                onClick={stopAll}
+                aria-label="Stop listening and speaking"
+                title="Stop"
+              >
+                <IconStop />
               </button>
             )}
             <button onClick={ask} disabled={loading || !question.trim()}>

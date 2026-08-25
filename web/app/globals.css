@@ -49,43 +49,74 @@ a {
 }
 
 .container {
-  max-width: 1200px;
+  max-width: 1800px;
   margin: 0 auto;
-  padding: 3rem 1.5rem;
+  padding: 1.1rem 1.5rem 1.4rem;
   width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-.layout {
+.app-header {
+  flex: 0 0 auto;
+}
+
+.main-layout {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 1.5rem;
 }
 
-.panel-col {
-  flex: 0 0 60%;
-  max-width: 60%;
+.scene-col {
+  flex: 0 0 70%;
+  max-width: 70%;
+  min-width: 0;
+  min-height: 0;
 }
 
 .chat-col {
-  flex: 0 0 40%;
-  max-width: 40%;
+  flex: 0 0 30%;
+  max-width: 30%;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  max-height: 400px;
   overflow-y: auto;
 }
 
+/* Without this, flexbox's automatic min-height can compress these children
+   instead of overflowing — which would clip a long answer's text rather
+   than letting the column scroll to it. */
+.chat-col > * {
+  flex-shrink: 0;
+}
+
 @media (max-width: 899px) {
-  .layout {
+  .container {
+    height: auto;
+    overflow: visible;
+  }
+
+  .main-layout {
     flex-direction: column;
     gap: 1.25rem;
   }
 
-  .panel-col,
+  .scene-col,
   .chat-col {
     flex: 1 1 auto;
     max-width: 100%;
     width: 100%;
+  }
+
+  .scene-col {
+    height: 60vh;
+    min-height: 420px;
   }
 
   .chat-col {
@@ -95,13 +126,14 @@ a {
 }
 
 h1 {
-  font-size: 1.75rem;
-  margin-bottom: 0.25rem;
+  font-size: 1.4rem;
+  margin-bottom: 0.15rem;
 }
 
 .subtitle {
   opacity: 0.7;
-  margin-bottom: 1.5rem;
+  font-size: 0.85rem;
+  margin-bottom: 0.75rem;
 }
 
 .input-row {
@@ -188,6 +220,48 @@ h1 {
   }
 }
 
+.speaker-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 2.6rem;
+  padding: 0;
+  border: 1px solid #999;
+  border-radius: 6px;
+  background: var(--background);
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+.speaker-button svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.speaker-button.muted {
+  opacity: 0.55;
+}
+
+.stop-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 2.6rem;
+  padding: 0;
+  border: 1px solid #d33;
+  border-radius: 6px;
+  background: rgba(211, 51, 51, 0.08);
+  color: #d33;
+  cursor: pointer;
+}
+
+.stop-button svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
 .mic-unsupported-note {
   margin-top: 0.5rem;
   font-size: 0.8rem;
@@ -227,33 +301,40 @@ h1 {
   color: #d33;
 }
 
-/* Hero panel: orb + connecting hub lines + 3D office, one live visual */
+/* Scene column: orb + connecting hub lines + office scene, one live visual
+   that dominates the layout — orb and office share the column's height in
+   a fixed ratio (38:62) so both scale up together as the viewport grows. */
 
-.hero-panel {
+.scene-col {
   position: relative;
-  width: 100%;
   border: 1px solid #262c3a;
   border-radius: 12px;
   background: linear-gradient(165deg, #12151d 0%, #171b26 55%, #141821 100%);
-  padding: 1.25rem 1.25rem 1.4rem;
-  margin-bottom: 1.5rem;
+  padding: 1rem 1.25rem 1.25rem;
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 0.5rem;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.scene-col .panel-header {
+  flex: 0 0 auto;
 }
 
 /* System orb (WebGL/Three.js particle sphere + symmetric SVG hub lines) */
 
 .system-orb {
   width: 100%;
+  flex: 38 1 0;
+  min-height: 150px;
 }
 
 .orb-hub-row {
   display: flex;
   align-items: center;
   gap: 0.25rem;
-  height: 230px;
+  width: 100%;
+  height: 100%;
 }
 
 .orb-lines {
@@ -291,9 +372,9 @@ h1 {
 
 .orb-canvas-col {
   position: relative;
-  flex: 0 0 230px;
-  width: 230px;
+  flex: 0 0 auto;
   height: 100%;
+  aspect-ratio: 1 / 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -414,22 +495,6 @@ h1 {
   }
 }
 
-/* System activity panel (professional dashboard-style tool status) */
-
-.system-panel {
-  position: relative;
-  width: 100%;
-  min-height: 400px;
-  border: 1px solid #262c3a;
-  border-radius: 12px;
-  background: linear-gradient(165deg, #12151d 0%, #171b26 55%, #141821 100%);
-  padding: 1.25rem 1.25rem 1.1rem;
-  display: flex;
-  flex-direction: column;
-  gap: 1.1rem;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
-}
-
 .panel-header {
   display: flex;
   align-items: center;
@@ -499,133 +564,8 @@ h1 {
   }
 }
 
-.tool-grid {
-  flex: 1 1 auto;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 0.75rem;
-  align-content: start;
-}
-
-.tool-card {
-  --accent: #7b869e;
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 0.65rem;
-  padding: 0.85rem 0.8rem;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(255, 255, 255, 0.015);
-  overflow: hidden;
-  transition:
-    border-color 0.35s ease,
-    background 0.35s ease,
-    box-shadow 0.35s ease,
-    transform 0.35s ease;
-}
-
-.tool-card.active {
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-  background: color-mix(in srgb, var(--accent) 10%, rgba(255, 255, 255, 0.02));
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent),
-    0 8px 20px -8px color-mix(in srgb, var(--accent) 55%, transparent);
-  transform: translateY(-1px);
-}
-
-.tool-icon {
-  flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 8px;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-}
-
-.tool-icon svg {
-  width: 17px;
-  height: 17px;
-}
-
-.tool-info {
-  min-width: 0;
-}
-
-.tool-title {
-  font-size: 0.82rem;
-  font-weight: 600;
-  color: #e4e8f2;
-  margin-bottom: 0.1rem;
-}
-
-.tool-desc {
-  font-size: 0.72rem;
-  color: #8b96ad;
-  line-height: 1.35;
-}
-
-.tool-card.active .tool-desc {
-  color: color-mix(in srgb, var(--accent) 70%, #e4e8f2);
-}
-
-.tool-scan {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    100deg,
-    transparent 0%,
-    color-mix(in srgb, var(--accent) 22%, transparent) 50%,
-    transparent 100%
-  );
-  background-size: 200% 100%;
-  animation: scan-sweep 1.6s linear infinite;
-  pointer-events: none;
-}
-
-@keyframes scan-sweep {
-  0% {
-    background-position: 150% 0;
-  }
-  100% {
-    background-position: -50% 0;
-  }
-}
-
-.panel-footer {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-  padding-top: 0.6rem;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
-}
-
-.footer-pulse {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #3a4152;
-  flex: 0 0 auto;
-}
-
-.footer-pulse.active {
-  background: #4fd6c8;
-  box-shadow: 0 0 8px 2px rgba(79, 214, 200, 0.5);
-  animation: dot-pulse 1.2s ease-in-out infinite;
-}
-
-.footer-text {
-  font-size: 0.78rem;
-  color: #8b96ad;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .tool-scan,
-  .status-dot,
-  .footer-pulse.active {
+  .status-dot {
     animation: none;
   }
 }
@@ -635,7 +575,8 @@ h1 {
 .office-scene {
   position: relative;
   width: 100%;
-  height: 400px;
+  flex: 62 1 0;
+  min-height: 180px;
   border: 1px solid #4b5262;
   border-radius: 8px;
   overflow: hidden;
