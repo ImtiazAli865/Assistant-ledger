@@ -108,13 +108,15 @@ function setVoiceEnabledPersisted(value: boolean) {
   for (const listener of voiceEnabledListeners) listener();
 }
 
-// Preferred spoken-voice languages in priority order, keyed by which
-// language the answer text itself is in — Urdu replies look for an
-// Urdu/Hindi-accented voice first, English replies look for an Indian/US/UK
-// English voice first, both falling back toward the other if unavailable.
-const PREFERRED_SPEECH_LANGS: Record<"ur" | "en", string[]> = {
-  ur: ["ur-PK", "hi-IN", "en-IN"],
-  en: ["en-IN", "en-US", "en-GB"],
+// Voice languages keyed by which language the answer text is actually in.
+// `primary` is the true target language family and must be fully exhausted
+// (a male voice, then any voice) before ever trying `fallback` — otherwise a
+// male voice in the wrong language (e.g. English) would outrank a correctly
+// -matched but female voice in the right language (e.g. Hindi), which reads
+// far worse than a gender mismatch.
+const VOICE_LANG_TIERS: Record<"ur" | "en", { primary: string[]; fallback: string[] }> = {
+  ur: { primary: ["ur-PK", "hi-IN"], fallback: ["en-IN", "en-US", "en-GB"] },
+  en: { primary: ["en-IN", "en-US", "en-GB"], fallback: ["hi-IN", "ur-PK"] },
 };
 
 // Roman-Urdu function words/particles that show up in almost every Urdu
@@ -162,31 +164,42 @@ function loadSpeechVoices(): Promise<SpeechSynthesisVoice[]> {
   });
 }
 
-// Prefers a male voice matching the reply's language, but never drops the
-// language match just to get a male voice — matching language outranks
-// matching gender, since a wrong-language voice reads worse than a wrong-gender one.
-function pickSpeechVoice(voices: SpeechSynthesisVoice[], replyLang: "ur" | "en"): SpeechSynthesisVoice | null {
-  const langs = PREFERRED_SPEECH_LANGS[replyLang];
-
+function findVoiceForLangs(
+  voices: SpeechSynthesisVoice[],
+  langs: string[],
+  requireMale: boolean
+): SpeechSynthesisVoice | null {
   for (const lang of langs) {
-    const exactMale = voices.find((v) => v.lang?.toLowerCase() === lang.toLowerCase() && isLikelyMaleVoice(v));
-    if (exactMale) return exactMale;
-  }
-  for (const lang of langs) {
-    const prefix = lang.split("-")[0].toLowerCase();
-    const partialMale = voices.find((v) => v.lang?.toLowerCase().startsWith(prefix) && isLikelyMaleVoice(v));
-    if (partialMale) return partialMale;
-  }
-  for (const lang of langs) {
-    const exact = voices.find((v) => v.lang?.toLowerCase() === lang.toLowerCase());
+    const exact = voices.find(
+      (v) => v.lang?.toLowerCase() === lang.toLowerCase() && (!requireMale || isLikelyMaleVoice(v))
+    );
     if (exact) return exact;
   }
   for (const lang of langs) {
     const prefix = lang.split("-")[0].toLowerCase();
-    const partial = voices.find((v) => v.lang?.toLowerCase().startsWith(prefix));
+    const partial = voices.find(
+      (v) => v.lang?.toLowerCase().startsWith(prefix) && (!requireMale || isLikelyMaleVoice(v))
+    );
     if (partial) return partial;
   }
-  return voices.find(isLikelyMaleVoice) ?? voices[0] ?? null;
+  return null;
+}
+
+// Prefers a male voice matching the reply's language, but never drops the
+// language match just to get a male voice — the whole `primary` language
+// family (male, then any gender) is exhausted before `fallback` is even
+// considered, since a wrong-language voice reads worse than a wrong-gender one.
+function pickSpeechVoice(voices: SpeechSynthesisVoice[], replyLang: "ur" | "en"): SpeechSynthesisVoice | null {
+  const { primary, fallback } = VOICE_LANG_TIERS[replyLang];
+  return (
+    findVoiceForLangs(voices, primary, true) ??
+    findVoiceForLangs(voices, primary, false) ??
+    findVoiceForLangs(voices, fallback, true) ??
+    findVoiceForLangs(voices, fallback, false) ??
+    voices.find(isLikelyMaleVoice) ??
+    voices[0] ??
+    null
+  );
 }
 
 type ToolKey =
