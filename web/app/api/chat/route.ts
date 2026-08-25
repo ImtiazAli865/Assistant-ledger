@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { addPayment, getBalance, listWorkers, profitReport, totalPayment } from "@/lib/ledger";
+import { sendBalanceReportOnWhatsApp } from "@/lib/whatsapp";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -56,6 +57,14 @@ const tools: Anthropic.Tool[] = [
     description: "Sab workers ka balance nikalo (total kaam minus total paid amount)",
     input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: "send_whatsapp_report",
+    description:
+      "Sab workers ke balances ka PDF report bana kar user ke WhatsApp number par bhejo. " +
+      "User jab bhi 'whatsapp report bhejo', 'send me whatsapp report', 'whatsapp par balance bhejo' " +
+      "jaisa kuch kahe to yeh tool call karo.",
+    input_schema: { type: "object", properties: {}, additionalProperties: false },
+  },
 ];
 
 const SYSTEM_PROMPT = `Aap MA Textile ke worker ledger (LedgerFlow) ke liye ek assistant hain.
@@ -83,6 +92,8 @@ async function executeTool(name: string, input: Record<string, unknown>): Promis
       });
     case "get_balance":
       return await getBalance();
+    case "send_whatsapp_report":
+      return await sendBalanceReportOnWhatsApp();
     default:
       return `Unknown tool: ${name}`;
   }

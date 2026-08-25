@@ -12,7 +12,13 @@ type ChatEvent =
 
 type LogEntry = { id: number; label: string };
 type Phase = "idle" | "thinking" | "tool" | "done";
-type ToolKey = "list_workers" | "get_balance" | "total_payment" | "profit_report" | "add_payment";
+type ToolKey =
+  | "list_workers"
+  | "get_balance"
+  | "total_payment"
+  | "profit_report"
+  | "add_payment"
+  | "send_whatsapp_report";
 
 function IconUsers() {
   return (
@@ -64,6 +70,20 @@ function IconPlusCircle() {
   );
 }
 
+function IconSend() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path
+        d="M17.5 2.5 9 11M17.5 2.5 12.3 17.2a.5.5 0 0 1-.93.03L9 11m8.5-8.5L2.8 7.7a.5.5 0 0 0 .03.93L9 11"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 // The four "stations" the office and the orb hub both organize around. Every
 // ledger tool maps to exactly one, so the whole UI (tool cards, orb hub
 // lines, and the 3D office) shares a single color + label per station.
@@ -84,6 +104,7 @@ const TOOL_STATION: Record<string, StationKey> = {
   add_payment: "payments",
   total_payment: "reports",
   profit_report: "reports",
+  send_whatsapp_report: "reports",
 };
 
 const TOOLS: Array<{
@@ -99,6 +120,7 @@ const TOOLS: Array<{
   { key: "add_payment", title: "Ledger Entry", description: "Record new payment", activeLabel: "Recording payment…", color: STATION_META.payments.hex, Icon: IconPlusCircle },
   { key: "total_payment", title: "Payments", description: "Totals & history", activeLabel: "Totaling payments…", color: STATION_META.reports.hex, Icon: IconReceipt },
   { key: "profit_report", title: "Reports", description: "Profit summary", activeLabel: "Building profit report…", color: STATION_META.reports.hex, Icon: IconChart },
+  { key: "send_whatsapp_report", title: "WhatsApp", description: "Send balance PDF", activeLabel: "Sending WhatsApp report…", color: STATION_META.reports.hex, Icon: IconSend },
 ];
 
 const PANEL_STATUS: Record<Phase, { label: string; note: string }> = {

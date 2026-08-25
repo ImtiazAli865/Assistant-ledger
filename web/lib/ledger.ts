@@ -101,7 +101,9 @@ export async function addPayment(input: {
   return `Nayi entry add ho gayi: ${name} - ${item}, ${pieces} pieces x Rs.${rate} = Rs.${total} (date: ${finalDate}, doc id: ${docRef.id})`;
 }
 
-export async function getBalance(): Promise<string> {
+export type BalanceRow = { worker: string; work: number; paid: number; balance: number };
+
+export async function loadBalanceRows(): Promise<BalanceRow[]> {
   const [entries, payments] = await Promise.all([loadEntries(), loadPayments()]);
 
   const workByWorker = new Map<string, number>();
@@ -118,11 +120,17 @@ export async function getBalance(): Promise<string> {
   }
 
   const workers = [...new Set([...workByWorker.keys(), ...paidByWorker.keys()])].sort();
-  const lines = workers.map((w) => {
+  return workers.map((w) => {
     const work = workByWorker.get(w) || 0;
     const paid = paidByWorker.get(w) || 0;
-    return `${w}: kaam Rs. ${work} - paid Rs. ${paid} = balance Rs. ${work - paid}`;
+    return { worker: w, work, paid, balance: work - paid };
   });
+}
 
+export async function getBalance(): Promise<string> {
+  const rows = await loadBalanceRows();
+  const lines = rows.map(
+    (r) => `${r.worker}: kaam Rs. ${r.work} - paid Rs. ${r.paid} = balance Rs. ${r.balance}`
+  );
   return lines.join("\n");
 }
