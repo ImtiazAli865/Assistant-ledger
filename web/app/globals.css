@@ -161,18 +161,33 @@ h1 {
   color: #d33;
 }
 
-/* System orb (WebGL/Three.js particle sphere + SVG connected nodes) */
+/* Hero panel: orb + connecting hub lines + 3D office, one live visual */
+
+.hero-panel {
+  position: relative;
+  width: 100%;
+  border: 1px solid #262c3a;
+  border-radius: 12px;
+  background: linear-gradient(165deg, #12151d 0%, #171b26 55%, #141821 100%);
+  padding: 1.25rem 1.25rem 1.4rem;
+  margin-bottom: 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+/* System orb (WebGL/Three.js particle sphere + symmetric SVG hub lines) */
 
 .system-orb {
   width: 100%;
-  margin-bottom: 1.25rem;
 }
 
-.orb-row {
+.orb-hub-row {
   display: flex;
   align-items: center;
   gap: 0.25rem;
-  height: 200px;
+  height: 230px;
 }
 
 .orb-lines {
@@ -210,12 +225,69 @@ h1 {
 
 .orb-canvas-col {
   position: relative;
-  flex: 0 0 190px;
-  width: 190px;
+  flex: 0 0 230px;
+  width: 230px;
   height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* 3D office scene (WebGL/Three.js low-poly isometric room) */
+
+.office3d-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.office3d-wrap {
+  position: relative;
+  width: 100%;
+  height: 260px;
+}
+
+.office3d-wrap canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.office3d-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.1rem;
+  justify-content: center;
+  padding-top: 0.5rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: #8b96ad;
+  transition: color 0.3s ease;
+}
+
+.legend-item.active {
+  color: #e4e8f2;
+  font-weight: 600;
+}
+
+.legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  box-shadow: 0 0 0 rgba(0, 0, 0, 0);
+  transition: box-shadow 0.3s ease, transform 0.3s ease;
+}
+
+.legend-item.active .legend-dot {
+  box-shadow: 0 0 8px 2px currentColor;
+  transform: scale(1.25);
 }
 
 .orb-canvas-wrap {
