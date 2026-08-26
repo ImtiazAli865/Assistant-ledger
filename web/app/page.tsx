@@ -141,6 +141,41 @@ function detectReplyLanguage(text: string): "ur" | "en" {
   return urduHits >= 2 ? "ur" : "en";
 }
 
+// Phrases that arm question-capture in auto listening mode. Checked with
+// startsWith against each newly-recognized speech segment (never the whole
+// cumulative transcript — see startWakeListening), so only the wake word
+// itself needs to lead a segment, not the entire continuous session.
+const WAKE_PHRASES = ["hey ledger", "assistant"];
+
+// Persisted manual/auto listening-mode toggle, exposed as an external store
+// for the same reason as the voice-output toggle above: reading it back on
+// mount must never need an effect-driven setState.
+const LISTEN_MODE_KEY = "ledgerflow-listen-mode";
+type ListenMode = "manual" | "auto";
+let listenModeListeners: Array<() => void> = [];
+let listenModeCache: ListenMode | null = null;
+
+function getListenModeSnapshot(): ListenMode {
+  if (listenModeCache === null) {
+    listenModeCache = window.localStorage.getItem(LISTEN_MODE_KEY) === "auto" ? "auto" : "manual";
+  }
+  return listenModeCache;
+}
+function getListenModeServerSnapshot(): ListenMode {
+  return "manual";
+}
+function subscribeListenMode(listener: () => void): () => void {
+  listenModeListeners.push(listener);
+  return () => {
+    listenModeListeners = listenModeListeners.filter((l) => l !== listener);
+  };
+}
+function setListenModePersisted(value: ListenMode) {
+  listenModeCache = value;
+  window.localStorage.setItem(LISTEN_MODE_KEY, value);
+  for (const listener of listenModeListeners) listener();
+}
+
 // Name-based heuristic for picking a male-sounding system voice — the
 // SpeechSynthesisVoice API exposes no gender field, so this is the only
 // signal available across browsers/OSes.
@@ -841,6 +876,12 @@ function SystemOrb({
 
   return (
     <div className="system-orb">
+      <div className="status-label-row">
+        <span className={`status-label-html${active ? " active" : ""}`}>
+          <span className="status-label-dot" />
+          {statusLabel}
+        </span>
+      </div>
       <div className="orb-hub-row">
         <svg
           className="orb-lines orb-lines-left"
@@ -869,7 +910,6 @@ function SystemOrb({
 
         <div className="orb-canvas-col">
           <ThreeOrb phase={phase} listening={listening} speaking={speaking} micLevelRef={micLevelRef} />
-          <div className={`status-label-html${active ? " active" : ""}`}>{statusLabel}</div>
         </div>
 
         <svg
@@ -1282,6 +1322,16 @@ function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }
         </g>
       </svg>
 
+      <video className="office-side-video office-side-left" autoPlay loop muted playsInline aria-hidden="true">
+        <source src="/video/left-side.mp4" type="video/mp4" />
+      </video>
+      <div className="office-side-fade office-side-fade-left" aria-hidden="true" />
+
+      <video className="office-side-video office-side-right" autoPlay loop muted playsInline aria-hidden="true">
+        <source src="/video/right-side.mp4" type="video/mp4" />
+      </video>
+      <div className="office-side-fade office-side-fade-right" aria-hidden="true" />
+
       <div className="office-legend">
         {STATION_ORDER.map((key) => {
           const meta = STATION_META[key];
@@ -1337,6 +1387,20 @@ export default function Home() {
   // the Stop button so an in-flight cancel() doesn't restart the mic.
   const autoRestartRef = useRef(true);
 
+  // Auto listening mode: an always-on wake-word ("Hey Ledger" / "Assistant")
+  // recognizer that stays independent of the manual mic-button flow above —
+  // it only ever hands off into startListening()/stopListening() once the
+  // wake word fires, so manual mode's own behavior is untouched.
+  const listenMode = useSyncExternalStore(subscribeListenMode, getListenModeSnapshot, getListenModeServerSnapshot);
+  const listenModeRef = useRef<ListenMode>(listenMode);
+  const [autoWakeListening, setAutoWakeListening] = useState(false);
+  const [wakeReminder, setWakeReminder] = useState(false);
+  const wakeRecognitionRef = useRef<SpeechRecognition | null>(null);
+  const wakeReminderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wakeRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resumeWakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wasSpeakingRef = useRef(false);
+
   function stopListening() {
     if (silenceTimerRef.current !== null) {
       clearTimeout(silenceTimerRef.current);
@@ -1375,11 +1439,144 @@ export default function Home() {
     setListening(false);
   }
 
+  function resetWakeReminderTimer() {
+    if (wakeReminderTimerRef.current !== null) clearTimeout(wakeReminderTimerRef.current);
+    setWakeReminder(false);
+    wakeReminderTimerRef.current = setTimeout(() => setWakeReminder(true), 30000);
+  }
+
+  function stopWakeListening() {
+    if (wakeReminderTimerRef.current !== null) {
+      clearTimeout(wakeReminderTimerRef.current);
+      wakeReminderTimerRef.current = null;
+    }
+    if (wakeRestartTimerRef.current !== null) {
+      clearTimeout(wakeRestartTimerRef.current);
+      wakeRestartTimerRef.current = null;
+    }
+    const recognition = wakeRecognitionRef.current;
+    if (recognition) {
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try {
+        recognition.stop();
+      } catch {
+        // already stopped
+      }
+      wakeRecognitionRef.current = null;
+    }
+    setAutoWakeListening(false);
+    setWakeReminder(false);
+  }
+
+  // Always-on wake-word listener for auto mode. Runs a separate
+  // SpeechRecognition instance from the manual question-capture one above —
+  // never concurrently, since the wake match immediately stops this one
+  // before handing off to startListening(). Browsers silently end a
+  // `continuous` recognizer after a pause, so onend restarts it as long as
+  // we're still supposed to be wake-listening.
+  function startWakeListening() {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor || wakeRecognitionRef.current || listening || speaking || listenModeRef.current !== "auto") return;
+
+    const recognition = new Ctor();
+    recognition.lang = "en-IN";
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event) => {
+      // Only the segments touched by this event — never the whole
+      // cumulative transcript, which would keep growing across a long
+      // wake session and break a leading-phrase match after the first
+      // unrelated utterance.
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const segment = event.results[i][0].transcript.trim().toLowerCase();
+        if (WAKE_PHRASES.some((phrase) => segment.startsWith(phrase))) {
+          stopWakeListening();
+          startListening();
+          return;
+        }
+      }
+      resetWakeReminderTimer();
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        setMicError("Microphone permission denied. Please allow mic access in your browser settings and try again.");
+        listenModeRef.current = "manual";
+        setListenModePersisted("manual");
+        stopWakeListening();
+      }
+      // benign errors (no-speech / aborted / network hiccups) are left to onend's restart
+    };
+
+    recognition.onend = () => {
+      if (wakeRecognitionRef.current !== recognition || listenModeRef.current !== "auto") return;
+      wakeRestartTimerRef.current = setTimeout(() => {
+        wakeRestartTimerRef.current = null;
+        try {
+          recognition.start();
+        } catch {
+          // already running / transient restart race — next onend retries
+        }
+      }, 250);
+    };
+
+    wakeRecognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      wakeRecognitionRef.current = null;
+      return;
+    }
+    setAutoWakeListening(true);
+    resetWakeReminderTimer();
+  }
+
+  // Toggling is the only place listenMode actually changes (aside from the
+  // permission-denied fallback in startWakeListening's onerror above), so
+  // listenModeRef is kept in sync right here rather than via an effect —
+  // an effect body calling stopWakeListening()'s setState synchronously on
+  // every mode change would trigger cascading renders.
+  function toggleListenMode() {
+    const next = listenMode === "auto" ? "manual" : "auto";
+    listenModeRef.current = next;
+    setListenModePersisted(next);
+    if (next !== "auto") stopWakeListening();
+  }
+
+  // Resumes wake-listening whenever auto mode is idle (not mid-question,
+  // not speaking, not waiting on the assistant). A 1.5s cooldown applies
+  // only right after speech just finished, so the mic doesn't pick up the
+  // tail end of the assistant's own voice; every other idle transition
+  // (mode just enabled, an abandoned question capture) resumes immediately.
+  useEffect(() => {
+    const justFinishedSpeaking = wasSpeakingRef.current && !speaking;
+    wasSpeakingRef.current = speaking;
+
+    if (listenMode !== "auto" || listening || speaking || loading || wakeRecognitionRef.current) return;
+
+    const timer = setTimeout(() => {
+      resumeWakeTimerRef.current = null;
+      startWakeListening();
+    }, justFinishedSpeaking ? 1500 : 0);
+    resumeWakeTimerRef.current = timer;
+
+    return () => {
+      clearTimeout(timer);
+      if (resumeWakeTimerRef.current === timer) resumeWakeTimerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listenMode, listening, speaking, loading]);
+
   // Cleanup on unmount only — refs stay current across renders, so the
   // closure captured at mount is enough to tear everything down safely.
   useEffect(() => {
     return () => {
       stopListening();
+      stopWakeListening();
+      if (resumeWakeTimerRef.current !== null) clearTimeout(resumeWakeTimerRef.current);
       window.speechSynthesis?.cancel();
     };
   }, []);
@@ -1395,8 +1592,8 @@ export default function Home() {
     } catch (err) {
       setMicError(
         err instanceof DOMException && err.name === "NotAllowedError"
-          ? "Microphone permission denied hai. Browser settings mein mic allow karke dobara try karein."
-          : "Microphone access nahi mil saka."
+          ? "Microphone permission denied. Please allow mic access in your browser settings and try again."
+          : "Could not access the microphone."
       );
       return;
     }
@@ -1455,9 +1652,9 @@ export default function Home() {
 
     recognition.onerror = (event) => {
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-        setMicError("Microphone permission denied hai. Browser settings mein mic allow karke dobara try karein.");
+        setMicError("Microphone permission denied. Please allow mic access in your browser settings and try again.");
       } else if (event.error !== "aborted" && event.error !== "no-speech") {
-        setMicError("Voice recognition mein masla aa gaya, dobara koshish karein.");
+        setMicError("Something went wrong with voice recognition. Please try again.");
       }
       stopListening();
     };
@@ -1494,6 +1691,7 @@ export default function Home() {
     if (!ttsSupported || !voiceEnabled || !text.trim()) return;
 
     stopListening();
+    stopWakeListening();
     window.speechSynthesis.cancel();
     autoRestartRef.current = true;
 
@@ -1512,7 +1710,12 @@ export default function Home() {
       utterance.onstart = () => setSpeaking(true);
       utterance.onend = () => {
         setSpeaking(false);
-        if (autoRestartRef.current && voiceEnabled && micSupported) {
+        // Manual mode resumes the mic immediately, exactly as before. Auto
+        // mode's resume (wake-listening, after a 1.5s cooldown) is handled
+        // entirely by the effect above, keyed off `speaking` turning false —
+        // calling startListening() here would wrongly re-open question
+        // capture instead of going back to wake-word listening.
+        if (autoRestartRef.current && voiceEnabled && micSupported && listenModeRef.current === "manual") {
           startListening();
         }
       };
@@ -1527,6 +1730,11 @@ export default function Home() {
     window.speechSynthesis?.cancel();
     setSpeaking(false);
     stopListening();
+    stopWakeListening();
+    if (resumeWakeTimerRef.current !== null) {
+      clearTimeout(resumeWakeTimerRef.current);
+      resumeWakeTimerRef.current = null;
+    }
   }
 
   function toggleVoiceEnabled() {
@@ -1610,11 +1818,22 @@ export default function Home() {
     askRef.current = ask;
   });
 
+  const autoModeStatusText =
+    listenMode === "auto" && !speaking && !loading
+      ? listening
+        ? "Listening..."
+        : wakeReminder
+        ? "Still listening..."
+        : autoWakeListening
+        ? "Listening for wake word..."
+        : null
+      : null;
+
   return (
     <main className="container">
       <div className="app-header">
         <h1>LedgerFlow Assistant</h1>
-        <p className="subtitle">Apne workers ke ledger se related sawal poochein.</p>
+        <p className="subtitle">Ask anything about your workers and ledger.</p>
       </div>
 
       <div className="main-layout">
@@ -1631,16 +1850,49 @@ export default function Home() {
         </div>
 
         <div className="chat-col">
+          <video className="chat-bg-video" autoPlay loop muted playsInline aria-hidden="true">
+            <source src="/video/right-bg.mp4" type="video/mp4" />
+          </video>
+          <div className="chat-bg-overlay" aria-hidden="true" />
+
+          {listenMode === "auto" && (
+            <span className="auto-mode-indicator" title="Auto mode is on — mic is always listening" aria-hidden="true" />
+          )}
+
+          {micSupported && (
+            <div className="listen-mode-row">
+              <span className={`listen-mode-label${listenMode === "manual" ? " active" : ""}`}>Manual</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={listenMode === "auto"}
+                className={`listen-mode-toggle${listenMode === "auto" ? " auto" : ""}`}
+                onClick={toggleListenMode}
+                aria-label={
+                  listenMode === "auto" ? "Switch to manual listening mode" : "Switch to always-listening auto mode"
+                }
+                title={
+                  listenMode === "auto"
+                    ? "Auto mode: always listening for the wake phrase"
+                    : "Manual mode: click the mic to talk"
+                }
+              >
+                <span className="listen-mode-knob" />
+              </button>
+              <span className={`listen-mode-label${listenMode === "auto" ? " active" : ""}`}>Auto</span>
+            </div>
+          )}
+
           <div className="input-row">
             <input
               type="text"
               value={question}
-              placeholder="e.g. Sohail ka total payment kitna hai?"
+              placeholder="e.g. What is Sohail's total payment?"
               onChange={(e) => setQuestion(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && ask()}
               disabled={loading}
             />
-            {micSupported && (
+            {micSupported && listenMode === "manual" && (
               <button
                 type="button"
                 className={`mic-button${listening ? " listening" : ""}`}
@@ -1682,6 +1934,9 @@ export default function Home() {
 
           {!micSupported && (
             <p className="mic-unsupported-note">Voice input is not supported in this browser.</p>
+          )}
+          {autoModeStatusText && (
+            <p className={`auto-mode-status${wakeReminder ? " dim" : ""}`}>{autoModeStatusText}</p>
           )}
           {micError && <div className="mic-error">{micError}</div>}
 
