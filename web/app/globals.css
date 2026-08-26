@@ -363,11 +363,6 @@ h1 {
   opacity: 0.85;
 }
 
-.auto-mode-status.dim {
-  color: #8b96ad;
-  opacity: 0.55;
-}
-
 .mic-unsupported-note {
   margin-top: 0.5rem;
   font-size: 0.8rem;
@@ -1200,3 +1195,55 @@ h1 {
     transition: none;
   }
 }
+
+.naat-player-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 1rem;
+  transform: translateX(-50%);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid #00d4ff;
+  border-radius: 8px;
+  background: rgba(10, 14, 20, 0.92);
+  color: #e6f7ff;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+  max-width: min(90vw, 28rem);
+}
+
+.naat-player-track {
+  font-size: 0.85rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 10rem;
+}
+
+.naat-player-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 1px solid #00d4ff;
+  border-radius: 6px;
+  background: transparent;
+  color: #00d4ff;
+  cursor: pointer;
+}
+
+.naat-player-btn svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+.naat-player-volume {
+  width: 5.5rem;
+  accent-color: #00d4ff;
+}
+

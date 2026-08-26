@@ -44,6 +44,7 @@ interface SpeechRecognition extends EventTarget {
   interimResults: boolean;
   start(): void;
   stop(): void;
+  onstart: (() => void) | null;
   onresult: ((event: SpeechRecognitionEvent) => void) | null;
   onerror: ((event: SpeechRecognitionErrorEvent) => void) | null;
   onend: (() => void) | null;
@@ -141,11 +142,21 @@ function detectReplyLanguage(text: string): "ur" | "en" {
   return urduHits >= 2 ? "ur" : "en";
 }
 
-// Phrases that arm question-capture in auto listening mode. Checked with
-// startsWith against each newly-recognized speech segment (never the whole
-// cumulative transcript — see startWakeListening), so only the wake word
-// itself needs to lead a segment, not the entire continuous session.
-const WAKE_PHRASES = ["hey ledger", "assistant"];
+// Auto listening mode config. Wake-word detection (a continuous
+// SpeechRecognition instance listening for "hey ledger") turned out to be
+// unreliable on localhost HTTP — Chrome/Edge's recognizer needs a live
+// connection to the browser vendor's speech service even for "offline"
+// dictation, and a `localhost` origin doesn't get the same treatment a real
+// HTTPS origin does, so it kept failing with "network" errors before ever
+// hearing anything. Volume monitoring needs no speech-to-text at all until
+// the user is actually already talking, so it isn't exposed to that failure
+// mode: getUserMedia + AnalyserNode both work on localhost with plain HTTP.
+const AUTO_VOLUME_CHECK_MS = 100;
+const AUTO_VOLUME_RMS_THRESHOLD = 0.02;
+const AUTO_LOUD_STREAK_REQUIRED = 3;
+const AUTO_CAPTURE_MAX_MS = 6000;
+const AUTO_CAPTURE_SILENCE_MS = 1200;
+const AUTO_RESUME_DELAY_MS = 2000;
 
 // Persisted manual/auto listening-mode toggle, exposed as an external store
 // for the same reason as the voice-output toggle above: reading it back on
@@ -239,6 +250,21 @@ function pickSpeechVoice(voices: SpeechSynthesisVoice[], replyLang: "ur" | "en")
     voices[0] ??
     null
   );
+}
+
+// Naat/audio player: trigger phrases (matched as a substring, case-insensitive,
+// so both typed and voice-captured phrasing like "please naat lagao" still
+// hits) that play a random MP4 from public/naats instead of going to the chat API.
+const NAAT_TRIGGERS = ["naat lagao", "naat chala do", "thak gaya", "kuch lagao", "play naat"];
+const NAAT_RESPONSE_TEXT = "Ji zaroor, lijiye shukriya aapki mehnat ka";
+
+function matchesNaatTrigger(text: string): boolean {
+  const t = text.toLowerCase();
+  return NAAT_TRIGGERS.some((trigger) => t.includes(trigger));
+}
+
+function naatTrackLabel(file: string): string {
+  return file.replace(/\.mp4$/i, "");
 }
 
 type ToolKey =
@@ -346,6 +372,23 @@ function IconStop() {
   return (
     <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
       <rect x={4.5} y={4.5} width={11} height={11} rx={2} fill="currentColor" />
+    </svg>
+  );
+}
+
+function IconPlay() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M5.5 3.5v13l11-6.5-11-6.5Z" fill="currentColor" />
+    </svg>
+  );
+}
+
+function IconPause() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <rect x={4.5} y={3.5} width={4} height={13} rx={1} fill="currentColor" />
+      <rect x={11.5} y={3.5} width={4} height={13} rx={1} fill="currentColor" />
     </svg>
   );
 }
@@ -1387,19 +1430,127 @@ export default function Home() {
   // the Stop button so an in-flight cancel() doesn't restart the mic.
   const autoRestartRef = useRef(true);
 
-  // Auto listening mode: an always-on wake-word ("Hey Ledger" / "Assistant")
-  // recognizer that stays independent of the manual mic-button flow above —
-  // it only ever hands off into startListening()/stopListening() once the
-  // wake word fires, so manual mode's own behavior is untouched.
+  // Auto listening mode: continuous volume monitoring (getUserMedia + an
+  // AnalyserNode, no speech-to-text) that hands off to a single one-shot
+  // SpeechRecognition capture the moment the user actually starts talking.
+  // See the AUTO_* constants above for why this replaced wake-word
+  // detection. Independent of the manual mic-button flow above — it only
+  // ever hands off into startListening-shaped logic of its own, so manual
+  // mode's own state and behavior are untouched.
   const listenMode = useSyncExternalStore(subscribeListenMode, getListenModeSnapshot, getListenModeServerSnapshot);
   const listenModeRef = useRef<ListenMode>(listenMode);
-  const [autoWakeListening, setAutoWakeListening] = useState(false);
-  const [wakeReminder, setWakeReminder] = useState(false);
-  const wakeRecognitionRef = useRef<SpeechRecognition | null>(null);
-  const wakeReminderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wakeRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const resumeWakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // getListenModeServerSnapshot always returns "manual" (no localStorage on
+  // the server), so on a fresh page load with auto mode persisted from a
+  // prior session, the very first client render still matches that "manual"
+  // server snapshot (React requires this for hydration) and only corrects to
+  // "auto" on a later render once useSyncExternalStore re-checks the real
+  // client value. A ref seeded once via useRef(listenMode) would freeze on
+  // that first, wrong "manual" reading and never notice the correction —
+  // silently blocking auto mode from ever starting on reload. Re-assigning
+  // every render (idempotent, so safe under Strict Mode's double-render)
+  // keeps it truthful instead.
+  listenModeRef.current = listenMode;
+  const [autoMonitoring, setAutoMonitoring] = useState(false);
+  const [autoCapturing, setAutoCapturing] = useState(false);
+  const autoStreamRef = useRef<MediaStream | null>(null);
+  const autoAudioCtxRef = useRef<AudioContext | null>(null);
+  const autoAnalyserRef = useRef<AnalyserNode | null>(null);
+  const autoMonitorIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const autoLoudStreakRef = useRef(0);
+  const autoCaptureRecognitionRef = useRef<SpeechRecognition | null>(null);
+  const autoCaptureMaxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoCaptureSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wasSpeakingRef = useRef(false);
+
+  // Naat/audio player: files are listed from public/naats via the API route
+  // (the browser can't read the filesystem directly), then played through a
+  // plain <audio> element. `pendingNaatRef` lets speak()'s onend hand off
+  // into playback once the "Ji zaroor..." response has finished being said.
+  const [naatFiles, setNaatFiles] = useState<string[]>([]);
+  const [naatCurrentTrack, setNaatCurrentTrack] = useState<string | null>(null);
+  const [naatPlaying, setNaatPlaying] = useState(false);
+  const [naatVolume, setNaatVolume] = useState(1);
+  const naatAudioRef = useRef<HTMLAudioElement | null>(null);
+  const pendingNaatRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    fetch("/api/naats")
+      .then((res) => res.json())
+      .then((data: { files?: unknown }) => {
+        if (Array.isArray(data.files)) setNaatFiles(data.files.filter((f): f is string => typeof f === "string"));
+      })
+      .catch(() => {});
+  }, []);
+
+  function pickRandomNaat(): string | null {
+    if (naatFiles.length === 0) return null;
+    return naatFiles[Math.floor(Math.random() * naatFiles.length)];
+  }
+
+  function startNaatPlayback(file: string) {
+    const audio = naatAudioRef.current;
+    if (!audio) return;
+    audio.src = `/naats/${encodeURIComponent(file)}`;
+    audio.volume = naatVolume;
+    audio.currentTime = 0;
+    audio.play().catch(() => {});
+    setNaatCurrentTrack(file);
+    setNaatPlaying(true);
+  }
+
+  function toggleNaatPlayPause() {
+    const audio = naatAudioRef.current;
+    if (!audio || !naatCurrentTrack) return;
+    if (naatPlaying) {
+      audio.pause();
+      setNaatPlaying(false);
+    } else {
+      audio.play().catch(() => {});
+      setNaatPlaying(true);
+    }
+  }
+
+  function stopNaat() {
+    const audio = naatAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+    }
+    setNaatPlaying(false);
+    setNaatCurrentTrack(null);
+  }
+
+  function handleNaatVolumeChange(value: number) {
+    setNaatVolume(value);
+    if (naatAudioRef.current) naatAudioRef.current.volume = value;
+  }
+
+  function handleNaatRequest() {
+    setQuestion("");
+    setLog([]);
+    setError("");
+    setAnswer(NAAT_RESPONSE_TEXT);
+    const track = pickRandomNaat();
+    if (!track) {
+      setMicError("No naat files found in public/naats.");
+      return;
+    }
+    // speak() no-ops (never fires onend) when TTS is unsupported or muted —
+    // fall straight into playback in that case instead of queuing forever.
+    if (ttsSupported && voiceEnabled) {
+      pendingNaatRef.current = track;
+      speak(NAAT_RESPONSE_TEXT);
+    } else {
+      startNaatPlayback(track);
+    }
+  }
+
+  function logMicHeard(label: string, transcript: string, isFinal: boolean) {
+    console.log(
+      `[LedgerFlow mic] [${new Date().toLocaleTimeString()}] ${label} ${isFinal ? "(final)" : "(interim)"}: "${transcript}"`
+    );
+  }
 
   function stopListening() {
     if (silenceTimerRef.current !== null) {
@@ -1439,22 +1590,35 @@ export default function Home() {
     setListening(false);
   }
 
-  function resetWakeReminderTimer() {
-    if (wakeReminderTimerRef.current !== null) clearTimeout(wakeReminderTimerRef.current);
-    setWakeReminder(false);
-    wakeReminderTimerRef.current = setTimeout(() => setWakeReminder(true), 30000);
+  function stopAutoMonitoring() {
+    if (autoMonitorIntervalRef.current !== null) {
+      clearInterval(autoMonitorIntervalRef.current);
+      autoMonitorIntervalRef.current = null;
+    }
+    autoAnalyserRef.current = null;
+    if (autoAudioCtxRef.current) {
+      autoAudioCtxRef.current.close().catch(() => {});
+      autoAudioCtxRef.current = null;
+    }
+    if (autoStreamRef.current) {
+      for (const track of autoStreamRef.current.getTracks()) track.stop();
+      autoStreamRef.current = null;
+    }
+    autoLoudStreakRef.current = 0;
+    micLevelRef.current = 0;
+    setAutoMonitoring(false);
   }
 
-  function stopWakeListening() {
-    if (wakeReminderTimerRef.current !== null) {
-      clearTimeout(wakeReminderTimerRef.current);
-      wakeReminderTimerRef.current = null;
+  function stopAutoCapture() {
+    if (autoCaptureMaxTimerRef.current !== null) {
+      clearTimeout(autoCaptureMaxTimerRef.current);
+      autoCaptureMaxTimerRef.current = null;
     }
-    if (wakeRestartTimerRef.current !== null) {
-      clearTimeout(wakeRestartTimerRef.current);
-      wakeRestartTimerRef.current = null;
+    if (autoCaptureSilenceTimerRef.current !== null) {
+      clearTimeout(autoCaptureSilenceTimerRef.current);
+      autoCaptureSilenceTimerRef.current = null;
     }
-    const recognition = wakeRecognitionRef.current;
+    const recognition = autoCaptureRecognitionRef.current;
     if (recognition) {
       recognition.onresult = null;
       recognition.onerror = null;
@@ -1464,120 +1628,220 @@ export default function Home() {
       } catch {
         // already stopped
       }
-      wakeRecognitionRef.current = null;
+      autoCaptureRecognitionRef.current = null;
     }
-    setAutoWakeListening(false);
-    setWakeReminder(false);
+    setAutoCapturing(false);
   }
 
-  // Always-on wake-word listener for auto mode. Runs a separate
-  // SpeechRecognition instance from the manual question-capture one above —
-  // never concurrently, since the wake match immediately stops this one
-  // before handing off to startListening(). Browsers silently end a
-  // `continuous` recognizer after a pause, so onend restarts it as long as
-  // we're still supposed to be wake-listening.
-  function startWakeListening() {
+  // Watches raw mic volume (no speech-to-text) so auto mode can tell "user
+  // is talking" from ambient silence without ever needing a continuous
+  // SpeechRecognition instance running in the background. getUserMedia +
+  // AnalyserNode both work on localhost over plain HTTP, unlike the
+  // browser's speech-to-text service.
+  async function startAutoMonitoring() {
+    if (
+      autoMonitorIntervalRef.current ||
+      autoStreamRef.current ||
+      autoCapturing ||
+      listening ||
+      speaking ||
+      listenModeRef.current !== "auto"
+    )
+      return;
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      setMicError("Microphone permission denied. Please allow mic access in your browser settings and try again.");
+      listenModeRef.current = "manual";
+      setListenModePersisted("manual");
+      return;
+    }
+    // Mode may have changed (or monitoring/capture already started) while
+    // awaiting the permission prompt — don't leak this stream if so.
+    if (autoMonitorIntervalRef.current || autoCapturing || listening || speaking || listenModeRef.current !== "auto") {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+    autoStreamRef.current = stream;
+
+    const AudioContextCtor =
+      window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const audioCtx = new AudioContextCtor();
+    const source = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    autoAudioCtxRef.current = audioCtx;
+    autoAnalyserRef.current = analyser;
+    autoLoudStreakRef.current = 0;
+    console.log("[LedgerFlow auto] volume monitoring started");
+
+    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+    autoMonitorIntervalRef.current = setInterval(() => {
+      if (autoAnalyserRef.current !== analyser) return;
+      analyser.getByteTimeDomainData(dataArray);
+      let sumSquares = 0;
+      for (let i = 0; i < dataArray.length; i++) {
+        const v = (dataArray[i] - 128) / 128;
+        sumSquares += v * v;
+      }
+      const rms = Math.sqrt(sumSquares / dataArray.length);
+      micLevelRef.current = Math.min(1, rms * 4);
+
+      autoLoudStreakRef.current = rms > AUTO_VOLUME_RMS_THRESHOLD ? autoLoudStreakRef.current + 1 : 0;
+
+      if (autoLoudStreakRef.current >= AUTO_LOUD_STREAK_REQUIRED) {
+        console.log(`[LedgerFlow auto] volume threshold crossed (rms=${rms.toFixed(3)}) — starting capture`);
+        stopAutoMonitoring();
+        startAutoCapture();
+      }
+    }, AUTO_VOLUME_CHECK_MS);
+
+    setAutoMonitoring(true);
+  }
+
+  // Fires exactly one SpeechRecognition instance to capture the question
+  // that startAutoMonitoring's volume trigger just detected — never a
+  // continuously-running recognizer, which is what made wake-word detection
+  // fragile in the first place. Ends (and auto-submits whatever was heard)
+  // on a short silence gap, or unconditionally at the AUTO_CAPTURE_MAX_MS cap.
+  function startAutoCapture() {
     const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor || wakeRecognitionRef.current || listening || speaking || listenModeRef.current !== "auto") return;
+    if (!Ctor || autoCapturing || listening || speaking || listenModeRef.current !== "auto") {
+      startAutoMonitoring();
+      return;
+    }
+    setMicError("");
+    setQuestion("");
 
     const recognition = new Ctor();
     recognition.lang = "en-IN";
     recognition.continuous = true;
     recognition.interimResults = true;
 
-    recognition.onresult = (event) => {
-      // Only the segments touched by this event — never the whole
-      // cumulative transcript, which would keep growing across a long
-      // wake session and break a leading-phrase match after the first
-      // unrelated utterance.
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const segment = event.results[i][0].transcript.trim().toLowerCase();
-        if (WAKE_PHRASES.some((phrase) => segment.startsWith(phrase))) {
-          stopWakeListening();
-          startListening();
-          return;
-        }
+    let captured = "";
+    const finishCapture = () => {
+      stopAutoCapture();
+      const q = captured.trim();
+      if (q) {
+        console.log(`[LedgerFlow auto] submitting captured question: "${q}"`);
+        setQuestion(q);
+        askRef.current();
+      } else {
+        console.log("[LedgerFlow auto] capture ended with nothing heard — resuming monitoring");
       }
-      resetWakeReminderTimer();
+    };
+
+    recognition.onresult = (event) => {
+      let combined = "";
+      for (let i = 0; i < event.results.length; i++) {
+        combined += event.results[i][0].transcript;
+      }
+      captured = combined;
+      setQuestion(combined);
+      logMicHeard("auto capture", combined, event.results[event.results.length - 1]?.isFinal ?? false);
+
+      if (autoCaptureSilenceTimerRef.current !== null) clearTimeout(autoCaptureSilenceTimerRef.current);
+      autoCaptureSilenceTimerRef.current = setTimeout(finishCapture, AUTO_CAPTURE_SILENCE_MS);
     };
 
     recognition.onerror = (event) => {
+      console.error("[LedgerFlow auto] capture recognition.onerror:", event.error);
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
         setMicError("Microphone permission denied. Please allow mic access in your browser settings and try again.");
         listenModeRef.current = "manual";
         setListenModePersisted("manual");
-        stopWakeListening();
+      } else if (event.error !== "no-speech") {
+        setMicError(`Voice recognition error: ${event.error}`);
       }
-      // benign errors (no-speech / aborted / network hiccups) are left to onend's restart
     };
 
     recognition.onend = () => {
-      if (wakeRecognitionRef.current !== recognition || listenModeRef.current !== "auto") return;
-      wakeRestartTimerRef.current = setTimeout(() => {
-        wakeRestartTimerRef.current = null;
-        try {
-          recognition.start();
-        } catch {
-          // already running / transient restart race — next onend retries
-        }
-      }, 250);
+      console.log("[LedgerFlow auto] capture recognition.onend fired");
+      finishCapture();
     };
 
-    wakeRecognitionRef.current = recognition;
+    autoCaptureRecognitionRef.current = recognition;
     try {
       recognition.start();
-    } catch {
-      wakeRecognitionRef.current = null;
+      console.log("[LedgerFlow auto] capture recognition.start() called");
+    } catch (err) {
+      console.error("[LedgerFlow auto] capture recognition.start() threw:", err);
+      setMicError(`Could not start voice recognition: ${err instanceof Error ? err.message : String(err)}`);
+      autoCaptureRecognitionRef.current = null;
       return;
     }
-    setAutoWakeListening(true);
-    resetWakeReminderTimer();
+    setAutoCapturing(true);
+
+    autoCaptureMaxTimerRef.current = setTimeout(() => {
+      console.log("[LedgerFlow auto] capture hit the 6s cap");
+      finishCapture();
+    }, AUTO_CAPTURE_MAX_MS);
   }
 
   // Toggling is the only place listenMode actually changes (aside from the
-  // permission-denied fallback in startWakeListening's onerror above), so
+  // permission-denied fallback in startAutoMonitoring's catch above), so
   // listenModeRef is kept in sync right here rather than via an effect —
-  // an effect body calling stopWakeListening()'s setState synchronously on
+  // an effect body calling stopAutoMonitoring()'s setState synchronously on
   // every mode change would trigger cascading renders.
   function toggleListenMode() {
     const next = listenMode === "auto" ? "manual" : "auto";
     listenModeRef.current = next;
     setListenModePersisted(next);
-    if (next !== "auto") stopWakeListening();
+    if (next !== "auto") {
+      stopAutoMonitoring();
+      stopAutoCapture();
+    }
   }
 
-  // Resumes wake-listening whenever auto mode is idle (not mid-question,
-  // not speaking, not waiting on the assistant). A 1.5s cooldown applies
+  // Resumes volume monitoring whenever auto mode is idle (not mid-question,
+  // not speaking, not waiting on the assistant). A 2s cooldown applies
   // only right after speech just finished, so the mic doesn't pick up the
   // tail end of the assistant's own voice; every other idle transition
-  // (mode just enabled, an abandoned question capture) resumes immediately.
+  // (mode just enabled, an abandoned capture) resumes immediately.
   useEffect(() => {
     const justFinishedSpeaking = wasSpeakingRef.current && !speaking;
     wasSpeakingRef.current = speaking;
 
-    if (listenMode !== "auto" || listening || speaking || loading || wakeRecognitionRef.current) return;
+    if (
+      listenMode !== "auto" ||
+      listening ||
+      speaking ||
+      loading ||
+      autoCapturing ||
+      autoMonitorIntervalRef.current ||
+      autoCaptureRecognitionRef.current
+    )
+      return;
 
-    const timer = setTimeout(() => {
-      resumeWakeTimerRef.current = null;
-      startWakeListening();
-    }, justFinishedSpeaking ? 1500 : 0);
-    resumeWakeTimerRef.current = timer;
+    const timer = setTimeout(
+      () => {
+        autoResumeTimerRef.current = null;
+        startAutoMonitoring();
+      },
+      justFinishedSpeaking ? AUTO_RESUME_DELAY_MS : 0
+    );
+    autoResumeTimerRef.current = timer;
 
     return () => {
       clearTimeout(timer);
-      if (resumeWakeTimerRef.current === timer) resumeWakeTimerRef.current = null;
+      if (autoResumeTimerRef.current === timer) autoResumeTimerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listenMode, listening, speaking, loading]);
+  }, [listenMode, listening, speaking, loading, autoCapturing]);
 
   // Cleanup on unmount only — refs stay current across renders, so the
   // closure captured at mount is enough to tear everything down safely.
   useEffect(() => {
     return () => {
       stopListening();
-      stopWakeListening();
-      if (resumeWakeTimerRef.current !== null) clearTimeout(resumeWakeTimerRef.current);
+      stopAutoMonitoring();
+      stopAutoCapture();
+      if (autoResumeTimerRef.current !== null) clearTimeout(autoResumeTimerRef.current);
       window.speechSynthesis?.cancel();
+      naatAudioRef.current?.pause();
     };
   }, []);
 
@@ -1631,6 +1895,10 @@ export default function Home() {
 
     const AUTO_SUBMIT_SILENCE_MS = 1500;
 
+    recognition.onstart = () => {
+      console.log("[LedgerFlow question] recognition.onstart fired — mic is live");
+    };
+
     recognition.onresult = (event) => {
       if (noSpeechTimerRef.current !== null) {
         clearTimeout(noSpeechTimerRef.current);
@@ -1641,6 +1909,8 @@ export default function Home() {
       for (let i = 0; i < event.results.length; i++) {
         combined += event.results[i][0].transcript;
       }
+      const lastResult = event.results[event.results.length - 1];
+      logMicHeard("question", combined, lastResult?.isFinal ?? false);
       setQuestion(combined);
 
       if (silenceTimerRef.current !== null) clearTimeout(silenceTimerRef.current);
@@ -1651,20 +1921,29 @@ export default function Home() {
     };
 
     recognition.onerror = (event) => {
+      console.error("[LedgerFlow question] recognition.onerror:", event.error);
+      // Any error that reaches this handler is an unrequested abort — our own
+      // stopListening() nulls onerror out *before* calling recognition.stop(),
+      // so a user-initiated stop never fires this. That means "aborted" here
+      // is always external (mic grabbed by another app, tab backgrounded,
+      // OS-level hiccup, etc.) and deserves the same feedback as any other
+      // failure — silently swallowing it just makes the mic look dead.
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
         setMicError("Microphone permission denied. Please allow mic access in your browser settings and try again.");
-      } else if (event.error !== "aborted" && event.error !== "no-speech") {
-        setMicError("Something went wrong with voice recognition. Please try again.");
+      } else if (event.error !== "no-speech") {
+        setMicError(`Voice recognition error: ${event.error}`);
       }
       stopListening();
     };
 
     recognition.onend = () => {
+      console.log("[LedgerFlow question] recognition.onend fired");
       stopListening();
     };
 
     recognitionRef.current = recognition;
     recognition.start();
+    console.log("[LedgerFlow question] recognition.start() called");
     setListening(true);
 
     const NO_SPEECH_TIMEOUT_MS = 8000;
@@ -1691,7 +1970,8 @@ export default function Home() {
     if (!ttsSupported || !voiceEnabled || !text.trim()) return;
 
     stopListening();
-    stopWakeListening();
+    stopAutoMonitoring();
+    stopAutoCapture();
     window.speechSynthesis.cancel();
     autoRestartRef.current = true;
 
@@ -1710,11 +1990,20 @@ export default function Home() {
       utterance.onstart = () => setSpeaking(true);
       utterance.onend = () => {
         setSpeaking(false);
+        // A naat request queues its target file here instead of resuming the
+        // mic — the "Ji zaroor..." response has just finished being said, so
+        // now's when playback actually starts.
+        if (pendingNaatRef.current) {
+          const track = pendingNaatRef.current;
+          pendingNaatRef.current = null;
+          startNaatPlayback(track);
+          return;
+        }
         // Manual mode resumes the mic immediately, exactly as before. Auto
-        // mode's resume (wake-listening, after a 1.5s cooldown) is handled
+        // mode's resume (volume monitoring, after a 2s cooldown) is handled
         // entirely by the effect above, keyed off `speaking` turning false —
         // calling startListening() here would wrongly re-open question
-        // capture instead of going back to wake-word listening.
+        // capture instead of going back to ambient monitoring.
         if (autoRestartRef.current && voiceEnabled && micSupported && listenModeRef.current === "manual") {
           startListening();
         }
@@ -1730,10 +2019,11 @@ export default function Home() {
     window.speechSynthesis?.cancel();
     setSpeaking(false);
     stopListening();
-    stopWakeListening();
-    if (resumeWakeTimerRef.current !== null) {
-      clearTimeout(resumeWakeTimerRef.current);
-      resumeWakeTimerRef.current = null;
+    stopAutoMonitoring();
+    stopAutoCapture();
+    if (autoResumeTimerRef.current !== null) {
+      clearTimeout(autoResumeTimerRef.current);
+      autoResumeTimerRef.current = null;
     }
   }
 
@@ -1750,6 +2040,11 @@ export default function Home() {
   async function ask() {
     const q = question.trim();
     if (!q || loading) return;
+
+    if (matchesNaatTrigger(q)) {
+      handleNaatRequest();
+      return;
+    }
 
     setLoading(true);
     setLog([]);
@@ -1820,12 +2115,10 @@ export default function Home() {
 
   const autoModeStatusText =
     listenMode === "auto" && !speaking && !loading
-      ? listening
+      ? autoCapturing
         ? "Listening..."
-        : wakeReminder
-        ? "Still listening..."
-        : autoWakeListening
-        ? "Listening for wake word..."
+        : autoMonitoring
+        ? "Monitoring... (speak to ask)"
         : null
       : null;
 
@@ -1845,7 +2138,13 @@ export default function Home() {
               {speaking ? "Speaking" : PANEL_STATUS[phase].label}
             </span>
           </div>
-          <SystemOrb phase={phase} tool={activeTool} listening={listening} speaking={speaking} micLevelRef={micLevelRef} />
+          <SystemOrb
+            phase={phase}
+            tool={activeTool}
+            listening={listening || autoCapturing}
+            speaking={speaking}
+            micLevelRef={micLevelRef}
+          />
           <PixelOfficeScene phase={phase} tool={activeTool} />
         </div>
 
@@ -1856,7 +2155,11 @@ export default function Home() {
           <div className="chat-bg-overlay" aria-hidden="true" />
 
           {listenMode === "auto" && (
-            <span className="auto-mode-indicator" title="Auto mode is on — mic is always listening" aria-hidden="true" />
+            <span
+              className="auto-mode-indicator"
+              title="Auto mode is on — just start talking, no wake word needed"
+              aria-hidden="true"
+            />
           )}
 
           {micSupported && (
@@ -1873,7 +2176,7 @@ export default function Home() {
                 }
                 title={
                   listenMode === "auto"
-                    ? "Auto mode: always listening for the wake phrase"
+                    ? "Auto mode: monitors mic volume and starts capturing the moment you speak — no wake word needed."
                     : "Manual mode: click the mic to talk"
                 }
               >
@@ -1916,7 +2219,7 @@ export default function Home() {
                 {voiceEnabled ? <IconSpeaker /> : <IconSpeakerOff />}
               </button>
             )}
-            {(listening || speaking) && (
+            {(listening || speaking || autoCapturing) && (
               <button
                 type="button"
                 className="stop-button"
@@ -1935,9 +2238,7 @@ export default function Home() {
           {!micSupported && (
             <p className="mic-unsupported-note">Voice input is not supported in this browser.</p>
           )}
-          {autoModeStatusText && (
-            <p className={`auto-mode-status${wakeReminder ? " dim" : ""}`}>{autoModeStatusText}</p>
-          )}
+          {autoModeStatusText && <p className="auto-mode-status">{autoModeStatusText}</p>}
           {micError && <div className="mic-error">{micError}</div>}
 
           {log.length > 0 && (
@@ -1952,6 +2253,46 @@ export default function Home() {
           {error && <div className="error">Error: {error}</div>}
         </div>
       </div>
+
+      <audio
+        ref={naatAudioRef}
+        onEnded={stopNaat}
+        onPlay={() => setNaatPlaying(true)}
+        onPause={() => setNaatPlaying(false)}
+      />
+      {naatCurrentTrack && (
+        <div className="naat-player-bar">
+          <span className="naat-player-track">{naatTrackLabel(naatCurrentTrack)}</span>
+          <button
+            type="button"
+            className="naat-player-btn"
+            onClick={toggleNaatPlayPause}
+            aria-label={naatPlaying ? "Pause naat" : "Resume naat"}
+            title={naatPlaying ? "Pause" : "Play"}
+          >
+            {naatPlaying ? <IconPause /> : <IconPlay />}
+          </button>
+          <button
+            type="button"
+            className="naat-player-btn"
+            onClick={stopNaat}
+            aria-label="Stop naat"
+            title="Stop"
+          >
+            <IconStop />
+          </button>
+          <input
+            type="range"
+            className="naat-player-volume"
+            min={0}
+            max={1}
+            step={0.01}
+            value={naatVolume}
+            onChange={(e) => handleNaatVolumeChange(Number(e.target.value))}
+            aria-label="Naat volume"
+          />
+        </div>
+      )}
     </main>
   );
 }
