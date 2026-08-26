@@ -116,7 +116,7 @@ a {
 
   .scene-col {
     height: 60vh;
-    min-height: 420px;
+    min-height: 460px;
   }
 
   .chat-col {
@@ -303,7 +303,9 @@ h1 {
 
 /* Scene column: orb + connecting hub lines + office scene, one live visual
    that dominates the layout — orb and office share the column's height in
-   a fixed ratio (38:62) so both scale up together as the viewport grows. */
+   a fixed ratio (76:24) so both scale up together as the viewport grows.
+   The globe gets the lion's share of the height; the office scene keeps its
+   own min-height (below) so it never gets pushed off screen. */
 
 .scene-col {
   position: relative;
@@ -325,8 +327,8 @@ h1 {
 
 .system-orb {
   width: 100%;
-  flex: 38 1 0;
-  min-height: 150px;
+  flex: 76 1 0;
+  min-height: 200px;
 }
 
 .orb-hub-row {
@@ -448,6 +450,50 @@ h1 {
   text-shadow: 0 0 10px rgba(79, 214, 200, 0.75), 0 0 22px rgba(143, 123, 245, 0.45);
 }
 
+/* "AI" text overlay centered on the globe. --ai-glow-intensity is written
+   every animation frame by ThreeOrb (state target, blended with live mic
+   volume while listening) so the glow tracks the globe's own atmosphere
+   brightness without a React re-render per frame. --orb-size is written by
+   the same component's resize() as the canvas's actual measured edge length
+   (px), so the text scales proportionally with the globe itself rather than
+   with viewport width. */
+.ai-text-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.15rem;
+  pointer-events: none;
+  z-index: 1;
+  text-align: center;
+  --ai-glow-intensity: 0.55;
+  --orb-size: 320px;
+}
+
+.ai-text-main {
+  font-family: Arial, Helvetica, sans-serif;
+  font-weight: 800;
+  font-size: clamp(1.6rem, calc(var(--orb-size) * 0.27), 6rem);
+  letter-spacing: 0.3em;
+  color: #00d4ff;
+  text-shadow:
+    0 0 calc(8px * var(--ai-glow-intensity)) rgba(0, 212, 255, 0.9),
+    0 0 calc(22px * var(--ai-glow-intensity)) rgba(0, 212, 255, 0.6),
+    0 0 calc(42px * var(--ai-glow-intensity)) rgba(79, 214, 200, 0.35);
+}
+
+.ai-text-sub {
+  font-family: Arial, Helvetica, sans-serif;
+  font-weight: 600;
+  font-size: clamp(0.5rem, calc(var(--orb-size) * 0.072), 1.6rem);
+  letter-spacing: 0.12em;
+  color: rgba(210, 240, 255, 0.75);
+  text-transform: uppercase;
+  text-shadow: 0 0 calc(5px * var(--ai-glow-intensity)) rgba(0, 212, 255, 0.5);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .node-curve {
     transition: opacity 0.4s ease, stroke-width 0.4s ease;
@@ -492,6 +538,44 @@ h1 {
       offset-distance: 100%;
       opacity: 0;
     }
+  }
+
+  /* Thinking / calling a tool: "AI" flickers rapidly like electricity. */
+  .ai-text-overlay.state-thinking .ai-text-main {
+    animation: ai-flicker 0.85s steps(1, end) infinite;
+  }
+
+  @keyframes ai-flicker {
+    0%, 19%, 21%, 48%, 51%, 73%, 76%, 100% {
+      opacity: 1;
+    }
+    20%, 50%, 75% {
+      opacity: 0.3;
+    }
+    34% {
+      opacity: 0.65;
+    }
+  }
+
+  /* Speaking: bloom pulses outward in waves matching speech rhythm. */
+  .ai-text-overlay.state-speaking .ai-text-main,
+  .ai-text-overlay.state-speaking .ai-text-sub {
+    animation: ai-speak-pulse 1.05s ease-in-out infinite;
+  }
+
+  @keyframes ai-speak-pulse {
+    0%,
+    100% {
+      transform: scale(1);
+    }
+    50% {
+      transform: scale(1.06);
+    }
+  }
+
+  .ai-text-main,
+  .ai-text-sub {
+    transition: text-shadow 0.15s ease;
   }
 }
 
@@ -575,7 +659,7 @@ h1 {
 .office-scene {
   position: relative;
   width: 100%;
-  flex: 62 1 0;
+  flex: 24 1 0;
   min-height: 180px;
   border: 1px solid #4b5262;
   border-radius: 8px;

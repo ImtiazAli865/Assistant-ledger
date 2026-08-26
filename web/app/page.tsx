@@ -379,25 +379,22 @@ function rightCurveD(y: number) {
   return `M ${HUB_VIEWBOX_W - 30},${y} C ${HUB_VIEWBOX_W - 62},${y} ${HUB_VIEWBOX_W - 84},${HUB_CONVERGE_Y} 0,${HUB_CONVERGE_Y}`;
 }
 
-// Fibonacci sphere: evenly distributes `count` points on a unit sphere using
-// the golden angle, deterministic (no RNG) so it's stable across renders.
-// Reused below as the seed distribution for the head's general surface fill.
-function fibonacciSpherePositions(count: number): Float32Array {
-  const positions = new Float32Array(count * 3);
-  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-  for (let i = 0; i < count; i++) {
-    const y = 1 - (i / (count - 1)) * 2;
-    const radiusAtY = Math.sqrt(Math.max(0, 1 - y * y));
-    const theta = goldenAngle * i;
-    positions[i * 3] = Math.cos(theta) * radiusAtY;
-    positions[i * 3 + 1] = y;
-    positions[i * 3 + 2] = Math.sin(theta) * radiusAtY;
-  }
-  return positions;
-}
+// --- Earth globe ------------------------------------------------------
+//
+// A textured sphere (NASA "Blue Marble" atmosphere texture from the
+// three.js examples) with a Fresnel-rim atmosphere shell and a field of
+// independently orbiting "satellite" particles. No external model/asset
+// beyond the one texture image.
 
-// Deterministic PRNG (mulberry32) so the head's particle scatter is stable
-// across renders/reloads instead of reshuffling on every mount.
+const EARTH_TEXTURE_URL =
+  "https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/earth_atmos_2048.jpg";
+
+const GLOBE_ROTATION_PERIOD_S = 20; // one full spin every 20s at idle
+const GLOBE_BASE_ANGULAR_SPEED = (Math.PI * 2) / GLOBE_ROTATION_PERIOD_S;
+const SATELLITE_PARTICLE_COUNT = 360;
+
+// Deterministic PRNG (mulberry32) so the satellite scatter is stable across
+// renders/reloads instead of reshuffling on every mount.
 function mulberry32(seed: number): () => number {
   let a = seed;
   return function random() {
@@ -409,342 +406,123 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-// --- Procedural head: an implicit surface built from blended primitives ---
-//
-// The head has no external model/asset. It's a signed-distance field (SDF)
-// assembled from a handful of ellipsoids/spheres placed at the profile
-// silhouette points of a side-facing head — skull, brow/forehead, jaw, chin,
-// nose bridge, nose tip, lips, neck, and both ears — smoothly blended
-// (polynomial smooth-min) so they read as one organic surface rather than
-// separate blobs. Particles are then found by starting from a scatter of
-// seed points and using a few Newton iterations to walk each one downhill
-// along the field's gradient until it settles on the zero level set (the
-// surface) — the standard trick for sampling points on an implicit surface
-// without marching cubes or any mesh asset.
-//
-// Coordinates: +x = forward (the face points toward +x, i.e. screen right),
-// +y = up, +z = the ear-to-ear axis (head width).
-type HeadPrimitive = { c: [number, number, number]; r: [number, number, number]; k: number };
+// Each satellite particle orbits the globe on its own randomly-oriented
+// circular plane (basisU/basisV span that plane) at its own radius/speed/
+// phase — independent of the globe's own spin, like real satellites.
+type SatelliteField = {
+  basisU: Float32Array;
+  basisV: Float32Array;
+  radius: Float32Array;
+  speed: Float32Array;
+  phase: Float32Array;
+  scale: Float32Array;
+  colorMix: Float32Array;
+};
 
-// Placements below were verified with an exact (non-approximate) ellipsoid
-// membership test + 3D voxel flood-fill: the plain union of these primitives
-// is a single connected solid (every feature genuinely overlaps its
-// neighbour), so the smooth-min blend below can only ever add more surface,
-// never leave a feature floating disconnected from the rest of the head.
-const HEAD_PRIMITIVES: HeadPrimitive[] = [
-  { c: [-0.16, 0.46, 0], r: [0.56, 0.58, 0.5], k: 0 }, // skull (base shape, unioned in directly)
-  { c: [0.24, 0.58, 0], r: [0.34, 0.28, 0.42], k: 0.2 }, // forehead / brow
-  { c: [0.02, -0.18, 0], r: [0.38, 0.34, 0.4], k: 0.2 }, // jaw
-  { c: [0.4, -0.46, 0], r: [0.14, 0.14, 0.14], k: 0.1 }, // chin
-  { c: [0.46, 0.32, 0], r: [0.11, 0.11, 0.11], k: 0.09 }, // nose bridge
-  { c: [0.6, 0.2, 0], r: [0.13, 0.13, 0.13], k: 0.08 }, // nose tip
-  { c: [0.56, 0.06, 0], r: [0.09, 0.09, 0.09], k: 0.09 }, // philtrum (nose-to-lips bridge)
-  { c: [0.52, -0.06, 0], r: [0.11, 0.06, 0.16], k: 0.08 }, // lips
-  { c: [-0.14, -0.62, 0], r: [0.26, 0.42, 0.24], k: 0.22 }, // neck
-  { c: [-0.16, 0.05, 0.46], r: [0.1, 0.18, 0.14], k: 0.14 }, // right ear
-  { c: [-0.16, 0.05, -0.46], r: [0.1, 0.18, 0.14], k: 0.14 }, // left ear
-];
+function buildSatelliteField(count: number): SatelliteField {
+  const rng = mulberry32(0x53415431); // arbitrary fixed seed, just for determinism
+  const basisU = new Float32Array(count * 3);
+  const basisV = new Float32Array(count * 3);
+  const radius = new Float32Array(count);
+  const speed = new Float32Array(count);
+  const phase = new Float32Array(count);
+  const scale = new Float32Array(count);
+  const colorMix = new Float32Array(count);
 
-// IQ's approximate ellipsoid SDF: exact on the surface (which is all this
-// needs, since particles are projected onto the zero level set), reduces
-// exactly to a sphere SDF when rx=ry=rz.
-function sdEllipsoidApprox(
-  px: number, py: number, pz: number,
-  cx: number, cy: number, cz: number,
-  rx: number, ry: number, rz: number
-): number {
-  const dx = px - cx, dy = py - cy, dz = pz - cz;
-  const k0 = Math.sqrt((dx / rx) ** 2 + (dy / ry) ** 2 + (dz / rz) ** 2);
-  const k1 = Math.sqrt((dx / (rx * rx)) ** 2 + (dy / (ry * ry)) ** 2 + (dz / (rz * rz)) ** 2);
-  if (k1 < 1e-8) return -Math.min(rx, ry, rz);
-  return (k0 * (k0 - 1)) / k1;
+  const up = new THREE.Vector3(0, 1, 0);
+  const alt = new THREE.Vector3(1, 0, 0);
+
+  for (let i = 0; i < count; i++) {
+    const axis = new THREE.Vector3(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize();
+    const arbitrary = Math.abs(axis.dot(up)) < 0.9 ? up : alt;
+    const u = new THREE.Vector3().crossVectors(axis, arbitrary).normalize();
+    const v = new THREE.Vector3().crossVectors(axis, u).normalize();
+
+    basisU[i * 3] = u.x;
+    basisU[i * 3 + 1] = u.y;
+    basisU[i * 3 + 2] = u.z;
+    basisV[i * 3] = v.x;
+    basisV[i * 3 + 1] = v.y;
+    basisV[i * 3 + 2] = v.z;
+    radius[i] = 1.16 + rng() * 0.6;
+    speed[i] = (0.12 + rng() * 0.45) * (rng() < 0.5 ? -1 : 1);
+    phase[i] = rng() * Math.PI * 2;
+    scale[i] = 0.5 + rng() * 1.2;
+    colorMix[i] = rng();
+  }
+
+  return { basisU, basisV, radius, speed, phase, scale, colorMix };
 }
 
-// Polynomial smooth-min (IQ): blends two SDFs into one continuous surface
-// instead of the hard crease a plain Math.min would leave at the seam.
-function smin(a: number, b: number, k: number): number {
-  if (k <= 0) return Math.min(a, b);
-  const h = Math.max(k - Math.abs(a - b), 0) / k;
-  return Math.min(a, b) - h * h * k * 0.25;
+// Writes each satellite's current orbit position into `out` (a flat xyz
+// position buffer) for time `t` (seconds); called every frame.
+function updateSatellitePositions(field: SatelliteField, out: Float32Array, t: number) {
+  const { basisU, basisV, radius, speed, phase } = field;
+  const count = radius.length;
+  for (let i = 0; i < count; i++) {
+    const angle = phase[i] + t * speed[i];
+    const cos = Math.cos(angle) * radius[i];
+    const sin = Math.sin(angle) * radius[i];
+    out[i * 3] = basisU[i * 3] * cos + basisV[i * 3] * sin;
+    out[i * 3 + 1] = basisU[i * 3 + 1] * cos + basisV[i * 3 + 1] * sin;
+    out[i * 3 + 2] = basisU[i * 3 + 2] * cos + basisV[i * 3 + 2] * sin;
+  }
 }
 
-function headSDF(x: number, y: number, z: number): number {
-  let d = 0;
-  for (let i = 0; i < HEAD_PRIMITIVES.length; i++) {
-    const p = HEAD_PRIMITIVES[i];
-    const pd = sdEllipsoidApprox(x, y, z, p.c[0], p.c[1], p.c[2], p.r[0], p.r[1], p.r[2]);
-    d = i === 0 ? pd : smin(d, pd, p.k);
-  }
-  return d;
-}
-
-const SDF_GRADIENT_EPS = 0.0015;
-function headSDFGradient(x: number, y: number, z: number): [number, number, number] {
-  const inv = 1 / (2 * SDF_GRADIENT_EPS);
-  return [
-    (headSDF(x + SDF_GRADIENT_EPS, y, z) - headSDF(x - SDF_GRADIENT_EPS, y, z)) * inv,
-    (headSDF(x, y + SDF_GRADIENT_EPS, z) - headSDF(x, y - SDF_GRADIENT_EPS, z)) * inv,
-    (headSDF(x, y, z + SDF_GRADIENT_EPS) - headSDF(x, y, z - SDF_GRADIENT_EPS)) * inv,
-  ];
-}
-
-// Newton-walks a seed point downhill along the SDF gradient until it settles
-// on the surface, returning both the settled position and the surface
-// normal there (reused later to jitter particles along their own normal).
-function projectToHeadSurface(
-  x: number, y: number, z: number, iterations = 12
-): [number, number, number, number, number, number] {
-  let px = x, py = y, pz = z;
-  let nx = 0, ny = 1, nz = 0;
-  for (let i = 0; i < iterations; i++) {
-    const d = headSDF(px, py, pz);
-    const [gx, gy, gz] = headSDFGradient(px, py, pz);
-    const glen = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1e-6;
-    nx = gx / glen;
-    ny = gy / glen;
-    nz = gz / glen;
-    px -= nx * d;
-    py -= ny * d;
-    pz -= nz * d;
-  }
-  return [px, py, pz, nx, ny, nz];
-}
-
-const HEAD_PARTICLE_COUNT = 1800;
-
-// Named feature seeds guarantee every part called out in the design (nose,
-// lips, chin, ears, ...) gets enough particles of its own — a purely
-// general/uniform scatter would under-sample small features like the ears.
-function buildHeadParticles(totalCount: number): { positions: Float32Array; normals: Float32Array; count: number } {
-  const rng = mulberry32(0x4c4647); // "LFG" — arbitrary fixed seed, just for determinism
-  const featureSeeds: Array<{ center: [number, number, number]; radius: number; count: number }> = [
-    { center: HEAD_PRIMITIVES[1].c, radius: 0.4, count: 120 }, // forehead
-    { center: HEAD_PRIMITIVES[2].c, radius: 0.42, count: 150 }, // jaw
-    { center: HEAD_PRIMITIVES[3].c, radius: 0.16, count: 55 }, // chin
-    { center: HEAD_PRIMITIVES[4].c, radius: 0.13, count: 50 }, // nose bridge
-    { center: HEAD_PRIMITIVES[5].c, radius: 0.15, count: 70 }, // nose tip
-    { center: HEAD_PRIMITIVES[6].c, radius: 0.12, count: 35 }, // philtrum
-    { center: HEAD_PRIMITIVES[7].c, radius: 0.17, count: 60 }, // lips
-    { center: HEAD_PRIMITIVES[8].c, radius: 0.45, count: 170 }, // neck
-    { center: HEAD_PRIMITIVES[9].c, radius: 0.17, count: 85 }, // right ear
-    { center: HEAD_PRIMITIVES[10].c, radius: 0.17, count: 85 }, // left ear
-  ];
-  const featureTotal = featureSeeds.reduce((sum, f) => sum + f.count, 0);
-  const generalCount = Math.max(0, totalCount - featureTotal);
-
-  const seeds: Array<[number, number, number]> = [];
-
-  // General coverage: fibonacci points over a bounding ellipsoid enclosing
-  // the whole head+neck; projection below settles most of these onto the
-  // nearest large surface (skull, jaw, neck), giving even overall coverage.
-  const general = fibonacciSpherePositions(generalCount);
-  for (let i = 0; i < generalCount; i++) {
-    seeds.push([general[i * 3] * 0.85, general[i * 3 + 1] * 1.05, general[i * 3 + 2] * 0.68]);
-  }
-
-  // Feature coverage: points jittered around each named feature's own
-  // center, so small parts always end up with a visible particle cluster.
-  for (const feature of featureSeeds) {
-    for (let i = 0; i < feature.count; i++) {
-      const theta = Math.acos(2 * rng() - 1);
-      const phi = 2 * Math.PI * rng();
-      const r = feature.radius * (0.3 + 0.7 * rng());
-      seeds.push([
-        feature.center[0] + Math.sin(theta) * Math.cos(phi) * r,
-        feature.center[1] + Math.cos(theta) * r,
-        feature.center[2] + Math.sin(theta) * Math.sin(phi) * r,
-      ]);
-    }
-  }
-
-  const positions = new Float32Array(seeds.length * 3);
-  const normals = new Float32Array(seeds.length * 3);
-  for (let i = 0; i < seeds.length; i++) {
-    const [sx, sy, sz] = seeds[i];
-    const [px, py, pz, nx, ny, nz] = projectToHeadSurface(sx, sy, sz);
-    positions[i * 3] = px;
-    positions[i * 3 + 1] = py;
-    positions[i * 3 + 2] = pz;
-    normals[i * 3] = nx;
-    normals[i * 3 + 1] = ny;
-    normals[i * 3 + 2] = nz;
-  }
-
-  return { positions, normals, count: seeds.length };
-}
-
-// Builds the "neural network diagram" mesh: each particle links to its k
-// nearest neighbours, deduplicated into an undirected edge list, plus a
-// per-vertex BFS hop-distance from the head's core — used to animate a
-// pulse of light travelling outward through the mesh when thinking.
-function buildHeadMeshEdges(positions: Float32Array, k = 3): { edgePositions: Float32Array; edgeDepthRank: Float32Array } {
-  const n = positions.length / 3;
-  const neighbors: number[][] = Array.from({ length: n }, () => [] as number[]);
-
-  for (let i = 0; i < n; i++) {
-    const xi = positions[i * 3];
-    const yi = positions[i * 3 + 1];
-    const zi = positions[i * 3 + 2];
-    const best: Array<[number, number]> = [];
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      const dx = positions[j * 3] - xi;
-      const dy = positions[j * 3 + 1] - yi;
-      const dz = positions[j * 3 + 2] - zi;
-      const distSq = dx * dx + dy * dy + dz * dz;
-      if (best.length < k) {
-        best.push([distSq, j]);
-        best.sort((a, b) => a[0] - b[0]);
-      } else if (distSq < best[best.length - 1][0]) {
-        best[best.length - 1] = [distSq, j];
-        best.sort((a, b) => a[0] - b[0]);
-      }
-    }
-    neighbors[i] = best.map(([, j]) => j);
-  }
-
-  const edgeSet = new Set<string>();
-  const edges: Array<[number, number]> = [];
-  for (let i = 0; i < n; i++) {
-    for (const j of neighbors[i]) {
-      const key = i < j ? `${i}_${j}` : `${j}_${i}`;
-      if (edgeSet.has(key)) continue;
-      edgeSet.add(key);
-      edges.push(i < j ? [i, j] : [j, i]);
-    }
-  }
-
-  const adjacency: number[][] = Array.from({ length: n }, () => [] as number[]);
-  for (const [a, b] of edges) {
-    adjacency[a].push(b);
-    adjacency[b].push(a);
-  }
-
-  // BFS from the particle nearest the head's core outward through the mesh.
-  let rootIndex = 0;
-  let bestDistSq = Infinity;
-  for (let i = 0; i < n; i++) {
-    const dx = positions[i * 3];
-    const dy = positions[i * 3 + 1] - 0.1;
-    const dz = positions[i * 3 + 2];
-    const distSq = dx * dx + dy * dy + dz * dz;
-    if (distSq < bestDistSq) {
-      bestDistSq = distSq;
-      rootIndex = i;
-    }
-  }
-  const depth = new Int32Array(n).fill(-1);
-  depth[rootIndex] = 0;
-  const queue: number[] = [rootIndex];
-  let head = 0;
-  while (head < queue.length) {
-    const cur = queue[head++];
-    for (const next of adjacency[cur]) {
-      if (depth[next] === -1) {
-        depth[next] = depth[cur] + 1;
-        queue.push(next);
-      }
-    }
-  }
-  for (let i = 0; i < n; i++) if (depth[i] === -1) depth[i] = 0;
-  const maxDepth = Math.max(1, ...depth);
-
-  const edgePositions = new Float32Array(edges.length * 6);
-  const edgeDepthRank = new Float32Array(edges.length * 2);
-  edges.forEach(([a, b], idx) => {
-    edgePositions[idx * 6] = positions[a * 3];
-    edgePositions[idx * 6 + 1] = positions[a * 3 + 1];
-    edgePositions[idx * 6 + 2] = positions[a * 3 + 2];
-    edgePositions[idx * 6 + 3] = positions[b * 3];
-    edgePositions[idx * 6 + 4] = positions[b * 3 + 1];
-    edgePositions[idx * 6 + 5] = positions[b * 3 + 2];
-    edgeDepthRank[idx * 2] = depth[a] / maxDepth;
-    edgeDepthRank[idx * 2 + 1] = depth[b] / maxDepth;
-  });
-
-  return { edgePositions, edgeDepthRank };
-}
-
-// Soft radial glow sprite texture; `stops` are [offset, cssColor] pairs.
-function makeGlowTexture(stops: [number, string][]): THREE.CanvasTexture {
-  const size = 256;
-  const c = document.createElement("canvas");
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext("2d")!;
-  const grad = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size * 0.5);
-  for (const [offset, color] of stops) grad.addColorStop(offset, color);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
-  const texture = new THREE.CanvasTexture(c);
-  texture.needsUpdate = true;
-  return texture;
-}
-
-const HEAD_PARTICLE_VERTEX_SHADER = `
-  attribute vec3 aNormal;
+const SATELLITE_VERTEX_SHADER = `
   attribute float aScale;
   attribute float aPhase;
+  attribute vec3 aColor;
   uniform float uTime;
-  uniform float uJitterAmount;
-  uniform float uJitterSpeed;
   uniform float uSizeScale;
-  varying float vDepth;
   varying float vTwinkle;
+  varying vec3 vColor;
   void main() {
-    float wobble = sin(uTime * uJitterSpeed + aPhase) * uJitterAmount;
-    vec3 pos = position + aNormal * wobble;
-    vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
-    vDepth = -mvPosition.z;
-    vTwinkle = 0.75 + 0.25 * sin(uTime * 1.8 + aPhase * 1.3);
+    vColor = aColor;
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    vTwinkle = 0.55 + 0.45 * sin(uTime * 2.4 + aPhase);
     gl_Position = projectionMatrix * mvPosition;
-    gl_PointSize = (9.0 * aScale * uSizeScale * vTwinkle) / -mvPosition.z;
+    gl_PointSize = (7.0 * aScale * uSizeScale * vTwinkle) / -mvPosition.z;
   }
 `;
 
-// Particles further from the camera are dimmer and smaller (vDepth-driven
-// fade), giving the point cloud a sense of depth around the head.
-const HEAD_PARTICLE_FRAGMENT_SHADER = `
-  uniform vec3 uColor;
+const SATELLITE_FRAGMENT_SHADER = `
   uniform float uBrightness;
-  uniform float uNear;
-  uniform float uFar;
-  varying float vDepth;
   varying float vTwinkle;
+  varying vec3 vColor;
   void main() {
     vec2 c = gl_PointCoord - vec2(0.5);
     float d = length(c);
     if (d > 0.5) discard;
-    float depthFade = 1.0 - smoothstep(uNear, uFar, vDepth);
-    float soft = 1.0 - smoothstep(0.24, 0.5, d);
-    float glow = uBrightness * vTwinkle * (0.35 + 0.65 * depthFade);
-    gl_FragColor = vec4(uColor * (0.6 + 0.6 * depthFade) * vTwinkle, glow * soft);
+    float soft = 1.0 - smoothstep(0.2, 0.5, d);
+    float glow = uBrightness * vTwinkle;
+    gl_FragColor = vec4(vColor * (0.7 + 0.5 * vTwinkle), glow * soft);
   }
 `;
 
-// Each line vertex carries the BFS hop-rank of its endpoint particle; a
-// travelling sine wave keyed off that rank reads as a pulse of light
-// propagating outward through the mesh from the head's core.
-const HEAD_LINE_VERTEX_SHADER = `
-  attribute float aDepthRank;
-  uniform float uTime;
-  uniform float uPulseActive;
-  uniform float uPulseSpeed;
-  varying float vBrightness;
+// Fresnel-rim atmosphere shell (classic "earth glow" technique): a slightly
+// larger back-facing sphere whose brightness peaks at the silhouette edge
+// and fades toward the center, so it reads as a thin glowing halo hugging
+// the globe rather than a uniform tinted bubble.
+const ATMOSPHERE_VERTEX_SHADER = `
+  varying vec3 vNormal;
+  varying vec3 vViewDir;
   void main() {
-    float wave = 0.5 + 0.5 * sin(aDepthRank * 18.0 - uTime * uPulseSpeed);
-    float pulse = pow(wave, 4.0) * uPulseActive;
-    vBrightness = 0.16 + pulse * 1.4;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vNormal = normalize(normalMatrix * normal);
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    vViewDir = normalize(-mvPosition.xyz);
+    gl_Position = projectionMatrix * mvPosition;
   }
 `;
 
-const HEAD_LINE_FRAGMENT_SHADER = `
+const ATMOSPHERE_FRAGMENT_SHADER = `
   uniform vec3 uColor;
-  uniform float uBaseOpacity;
-  varying float vBrightness;
+  uniform float uIntensity;
+  varying vec3 vNormal;
+  varying vec3 vViewDir;
   void main() {
-    gl_FragColor = vec4(uColor, uBaseOpacity * vBrightness);
+    float rim = pow(0.68 - dot(vNormal, vViewDir), 3.0);
+    gl_FragColor = vec4(uColor, clamp(rim * uIntensity, 0.0, 1.0));
   }
 `;
 
@@ -755,7 +533,7 @@ type ThreeOrbState = {
   renderStatic: () => void;
 };
 
-// Synthetic amplitude curve used to pulse the head while TTS is speaking —
+// Synthetic amplitude curve used to pulse the globe while TTS is speaking —
 // there's no real audio signal to sample there, so two out-of-phase sine
 // waves approximate the same lively, uneven pulse the mic-driven listening
 // state gets from micLevelRef.
@@ -763,20 +541,13 @@ function speakingPulseLevel(timeMs: number): number {
   return Math.min(1, 0.35 + 0.35 * Math.abs(Math.sin(timeMs / 130)) + 0.2 * Math.abs(Math.sin(timeMs / 310)));
 }
 
-function headTargetsForPhase(phase: Phase, speaking: boolean) {
+function globeTargetsForPhase(phase: Phase, speaking: boolean) {
   const active = phase === "thinking" || phase === "tool";
   return {
-    brightness: active ? 1.0 : speaking ? 0.85 : 0.5,
-    jitterAmount: active ? 0.026 : 0.01,
-    jitterSpeed: active ? 3.4 : 1.0,
-    sizeScale: active ? 1.15 : 1.0,
-    pulseActive: active ? 1.0 : 0.1,
-    pulseSpeed: active ? 6.5 : 1.6,
-    yawAmplitude: active ? THREE.MathUtils.degToRad(11) : THREE.MathUtils.degToRad(6),
-    yawSpeed: active ? 2600 : 7000,
-    haloOpacity: speaking ? 0.4 : active ? 0.2 : 0.1,
-    haloScale: speaking ? 1.4 : active ? 1.15 : 1.0,
-    bloomStrength: speaking ? 0.85 : active ? 0.65 : 0.45,
+    rotationSpeedMult: active ? 4.5 : speaking ? 1.6 : 1,
+    atmosphereIntensity: active ? 0.95 : speaking ? 0.8 : 0.5,
+    satelliteBrightness: active ? 1.25 : 1,
+    bloomStrength: speaking ? 0.7 : active ? 0.62 : 0.45,
   };
 }
 
@@ -816,10 +587,10 @@ function ThreeOrb({
     if (!canvas || !container) return;
 
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const HEAD_COLOR = new THREE.Color(0x00d4ff);
+    const ATMOSPHERE_COLOR = new THREE.Color(0x00d4ff);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 10);
+    const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 20);
     camera.position.z = 3.4;
 
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
@@ -827,86 +598,80 @@ function ThreeOrb({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
 
-    const { positions, normals, count } = buildHeadParticles(HEAD_PARTICLE_COUNT);
-    const scales = new Float32Array(count);
-    const phases = new Float32Array(count);
-    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-    for (let i = 0; i < count; i++) {
-      scales[i] = 0.7 + (i % 5) * 0.08;
-      phases[i] = (i * goldenAngle) % (Math.PI * 2);
+    // --- Earth sphere ---
+    const earthGroup = new THREE.Group();
+    const textureLoader = new THREE.TextureLoader();
+    const earthTexture = textureLoader.load(EARTH_TEXTURE_URL);
+    earthTexture.colorSpace = THREE.SRGBColorSpace;
+    earthTexture.anisotropy = 4;
+    const earthMaterial = new THREE.MeshPhongMaterial({
+      map: earthTexture,
+      specular: new THREE.Color(0x223344),
+      shininess: 6,
+    });
+    const earthMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), earthMaterial);
+    earthGroup.add(earthMesh);
+    scene.add(earthGroup);
+
+    // Lighting: a fixed "sun" so the globe's spin reads as day/night rolling
+    // under it, plus a dim cyan-tinted ambient fill so the night side never
+    // goes fully black.
+    const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
+    sunLight.position.set(3, 1.6, 4.5);
+    scene.add(sunLight);
+    const ambientLight = new THREE.AmbientLight(0x3a5a7a, 1.9);
+    scene.add(ambientLight);
+
+    // Thin Fresnel-rim atmosphere glow, slightly larger than the globe.
+    const atmosphereMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: ATMOSPHERE_COLOR.clone() },
+        uIntensity: { value: 0.55 },
+      },
+      vertexShader: ATMOSPHERE_VERTEX_SHADER,
+      fragmentShader: ATMOSPHERE_FRAGMENT_SHADER,
+      side: THREE.BackSide,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const atmosphereMesh = new THREE.Mesh(new THREE.SphereGeometry(1.09, 64, 64), atmosphereMaterial);
+    scene.add(atmosphereMesh);
+
+    // --- Orbiting satellite particles ---
+    const satelliteField = buildSatelliteField(SATELLITE_PARTICLE_COUNT);
+    const satellitePositions = new Float32Array(SATELLITE_PARTICLE_COUNT * 3);
+    updateSatellitePositions(satelliteField, satellitePositions, 0);
+    const satelliteColors = new Float32Array(SATELLITE_PARTICLE_COUNT * 3);
+    const WHITE = new THREE.Color(0xffffff);
+    const CYAN = new THREE.Color(0x00d4ff);
+    for (let i = 0; i < SATELLITE_PARTICLE_COUNT; i++) {
+      const mixed = WHITE.clone().lerp(CYAN, satelliteField.colorMix[i]);
+      satelliteColors[i * 3] = mixed.r;
+      satelliteColors[i * 3 + 1] = mixed.g;
+      satelliteColors[i * 3 + 2] = mixed.b;
     }
 
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute("aNormal", new THREE.BufferAttribute(normals, 3));
-    geometry.setAttribute("aScale", new THREE.BufferAttribute(scales, 1));
-    geometry.setAttribute("aPhase", new THREE.BufferAttribute(phases, 1));
+    const satelliteGeometry = new THREE.BufferGeometry();
+    satelliteGeometry.setAttribute("position", new THREE.BufferAttribute(satellitePositions, 3));
+    satelliteGeometry.setAttribute("aScale", new THREE.BufferAttribute(satelliteField.scale, 1));
+    satelliteGeometry.setAttribute("aPhase", new THREE.BufferAttribute(satelliteField.phase, 1));
+    satelliteGeometry.setAttribute("aColor", new THREE.BufferAttribute(satelliteColors, 3));
 
-    const particleMaterial = new THREE.ShaderMaterial({
+    const satelliteMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
-        uJitterAmount: { value: 0.01 },
-        uJitterSpeed: { value: 1.0 },
         uSizeScale: { value: 1.0 },
-        uBrightness: { value: 0.5 },
-        uColor: { value: HEAD_COLOR.clone() },
-        uNear: { value: camera.position.z - 1.6 },
-        uFar: { value: camera.position.z + 1.6 },
+        uBrightness: { value: 1.0 },
       },
-      vertexShader: HEAD_PARTICLE_VERTEX_SHADER,
-      fragmentShader: HEAD_PARTICLE_FRAGMENT_SHADER,
+      vertexShader: SATELLITE_VERTEX_SHADER,
+      fragmentShader: SATELLITE_FRAGMENT_SHADER,
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    const points = new THREE.Points(geometry, particleMaterial);
-    points.renderOrder = 2;
-
-    const { edgePositions, edgeDepthRank } = buildHeadMeshEdges(positions, 3);
-    const lineGeometry = new THREE.BufferGeometry();
-    lineGeometry.setAttribute("position", new THREE.BufferAttribute(edgePositions, 3));
-    lineGeometry.setAttribute("aDepthRank", new THREE.BufferAttribute(edgeDepthRank, 1));
-
-    const lineMaterial = new THREE.ShaderMaterial({
-      uniforms: {
-        uTime: { value: 0 },
-        uPulseActive: { value: 0.1 },
-        uPulseSpeed: { value: 1.6 },
-        uColor: { value: HEAD_COLOR.clone() },
-        uBaseOpacity: { value: 0.28 },
-      },
-      vertexShader: HEAD_LINE_VERTEX_SHADER,
-      fragmentShader: HEAD_LINE_FRAGMENT_SHADER,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    const lines = new THREE.LineSegments(lineGeometry, lineMaterial);
-    lines.renderOrder = 1;
-
-    const headGroup = new THREE.Group();
-    headGroup.add(lines);
-    headGroup.add(points);
-    scene.add(headGroup);
-
-    // Soft ambient glow behind the head; mostly dormant, blooms outward
-    // when speaking (see the "speaking" case in the animate loop below).
-    const haloTexture = makeGlowTexture([
-      [0, "rgba(0,212,255,0.55)"],
-      [0.45, "rgba(0,150,255,0.22)"],
-      [1, "rgba(5,7,10,0)"],
-    ]);
-    const haloMaterial = new THREE.SpriteMaterial({
-      map: haloTexture,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      opacity: 0.16,
-    });
-    const haloSprite = new THREE.Sprite(haloMaterial);
-    haloSprite.renderOrder = 0;
-    haloSprite.scale.setScalar(1.8);
-    scene.add(haloSprite);
+    const satellitePoints = new THREE.Points(satelliteGeometry, satelliteMaterial);
+    scene.add(satellitePoints);
 
     const composer = new EffectComposer(renderer);
     composer.addPass(new RenderPass(scene, camera));
@@ -925,6 +690,10 @@ function ThreeOrb({
       composer.setSize(w, h);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
+      // Drives the "AI" overlay text's font-size (see .ai-text-main/.ai-text-sub
+      // in globals.css) so it scales with the globe's actual rendered size
+      // rather than viewport width.
+      container!.style.setProperty("--orb-size", `${w}px`);
     }
     resize();
     const resizeObserver = new ResizeObserver(resize);
@@ -932,17 +701,16 @@ function ThreeOrb({
 
     const baseCameraZ = camera.position.z;
 
+    function applyGlowVar(intensity: number) {
+      container!.style.setProperty("--ai-glow-intensity", intensity.toFixed(3));
+    }
+
     function renderStatic() {
-      const t = headTargetsForPhase(phaseRef.current, speakingRef.current);
-      particleMaterial.uniforms.uBrightness.value = t.brightness;
-      particleMaterial.uniforms.uJitterAmount.value = t.jitterAmount;
-      particleMaterial.uniforms.uJitterSpeed.value = t.jitterSpeed;
-      particleMaterial.uniforms.uSizeScale.value = t.sizeScale;
-      lineMaterial.uniforms.uPulseActive.value = t.pulseActive;
-      lineMaterial.uniforms.uPulseSpeed.value = t.pulseSpeed;
-      haloMaterial.opacity = t.haloOpacity;
-      haloSprite.scale.setScalar(1.8 * t.haloScale);
+      const t = globeTargetsForPhase(phaseRef.current, speakingRef.current);
+      atmosphereMaterial.uniforms.uIntensity.value = t.atmosphereIntensity;
+      satelliteMaterial.uniforms.uBrightness.value = t.satelliteBrightness;
       bloomPass.strength = t.bloomStrength;
+      applyGlowVar(t.atmosphereIntensity);
       composer.render();
     }
 
@@ -956,50 +724,48 @@ function ThreeOrb({
       const animate = (time: number) => {
         const dt = Math.min(time - lastTime, 100);
         lastTime = time;
-        const t = headTargetsForPhase(phaseRef.current, speakingRef.current);
+        const t = globeTargetsForPhase(phaseRef.current, speakingRef.current);
         // Frame-rate independent easing: converges toward the target smoothly
         // regardless of the interval between frames.
         const ease = 1 - Math.pow(0.001, dt / 1000);
 
-        // While listening, live mic volume (0..1) boosts brightness/jitter
-        // on top of the phase target. While speaking, a synthetic pulse
-        // curve stands in for mic volume so the head reacts the same way to
-        // the assistant's own voice.
+        // While listening, live mic volume (0..1) boosts atmosphere
+        // brightness on top of the phase target. While speaking, a
+        // synthetic pulse curve stands in for mic volume so the globe reacts
+        // the same way to the assistant's own voice.
         const reactive = listeningRef.current || speakingRef.current;
         const micLevel = listeningRef.current
           ? micLevelRef.current
           : speakingRef.current
           ? speakingPulseLevel(time)
           : 0;
-        const brightnessTarget = reactive ? Math.min(1, t.brightness + micLevel * 0.4) : t.brightness;
-        const jitterTarget = reactive ? t.jitterAmount + micLevel * 0.045 : t.jitterAmount;
-        const pulseTarget = reactive ? Math.max(t.pulseActive, micLevel * 0.7) : t.pulseActive;
+        const atmosphereTarget = reactive
+          ? Math.min(1.15, t.atmosphereIntensity + micLevel * 0.45)
+          : t.atmosphereIntensity;
 
-        particleMaterial.uniforms.uTime.value = time / 1000;
-        particleMaterial.uniforms.uBrightness.value = lerp(particleMaterial.uniforms.uBrightness.value, brightnessTarget, ease);
-        particleMaterial.uniforms.uJitterAmount.value = lerp(particleMaterial.uniforms.uJitterAmount.value, jitterTarget, ease);
-        particleMaterial.uniforms.uJitterSpeed.value = lerp(particleMaterial.uniforms.uJitterSpeed.value, t.jitterSpeed, ease);
-        particleMaterial.uniforms.uSizeScale.value = lerp(particleMaterial.uniforms.uSizeScale.value, t.sizeScale, ease);
+        earthGroup.rotation.y += GLOBE_BASE_ANGULAR_SPEED * t.rotationSpeedMult * (dt / 1000);
 
-        lineMaterial.uniforms.uTime.value = time / 1000;
-        lineMaterial.uniforms.uPulseActive.value = lerp(lineMaterial.uniforms.uPulseActive.value, pulseTarget, ease);
-        lineMaterial.uniforms.uPulseSpeed.value = lerp(lineMaterial.uniforms.uPulseSpeed.value, t.pulseSpeed, ease);
+        atmosphereMaterial.uniforms.uIntensity.value = lerp(
+          atmosphereMaterial.uniforms.uIntensity.value,
+          atmosphereTarget,
+          ease
+        );
 
-        // Gentle overall "breathing" scale keeps the head feeling alive at rest.
-        const breathe = 1 + Math.sin(time / 2600) * 0.018;
-        headGroup.scale.setScalar(breathe);
+        satelliteMaterial.uniforms.uTime.value = time / 1000;
+        satelliteMaterial.uniforms.uBrightness.value = lerp(
+          satelliteMaterial.uniforms.uBrightness.value,
+          t.satelliteBrightness,
+          ease
+        );
+        updateSatellitePositions(satelliteField, satellitePositions, time / 1000);
+        satelliteGeometry.attributes.position.needsUpdate = true;
 
-        // A slow look-around sway — a few degrees back and forth, never a
-        // full spin — widening and quickening while thinking/running a tool.
-        headGroup.rotation.y = Math.sin(time / t.yawSpeed) * t.yawAmplitude;
-        headGroup.rotation.x = Math.sin(time / 5200) * 0.05;
-
-        // Speaking: a bloom of light pulses outward from the head, synced to
+        // Speaking: bloom pulses outward from the globe in waves matching
         // the same synthetic amplitude curve driving the speech animation.
-        const speakBloom = speakingRef.current ? 1 + speakingPulseLevel(time) * 0.3 : 1;
-        haloMaterial.opacity = lerp(haloMaterial.opacity, t.haloOpacity, ease);
-        haloSprite.scale.setScalar(1.8 * lerp(1, t.haloScale, ease) * speakBloom);
+        const speakBloom = speakingRef.current ? 1 + speakingPulseLevel(time) * 0.35 : 1;
         bloomPass.strength = lerp(bloomPass.strength, t.bloomStrength * speakBloom, ease);
+
+        applyGlowVar(atmosphereMaterial.uniforms.uIntensity.value);
 
         // Subtle camera parallax drift for a cinematic, "living" feel.
         camera.position.x = Math.sin(time / 5200) * 0.08;
@@ -1018,12 +784,13 @@ function ThreeOrb({
     return () => {
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
-      geometry.dispose();
-      particleMaterial.dispose();
-      lineGeometry.dispose();
-      lineMaterial.dispose();
-      haloTexture.dispose();
-      haloMaterial.dispose();
+      earthMesh.geometry.dispose();
+      earthMaterial.dispose();
+      earthTexture.dispose();
+      atmosphereMesh.geometry.dispose();
+      atmosphereMaterial.dispose();
+      satelliteGeometry.dispose();
+      satelliteMaterial.dispose();
       composer.dispose();
       renderer.dispose();
       stateRef.current = null;
@@ -1033,12 +800,26 @@ function ThreeOrb({
     // should re-run this mount-once WebGL setup.
   }, [micLevelRef]);
 
+  const active = phase === "thinking" || phase === "tool";
+  const aiStateClass = active
+    ? "state-thinking"
+    : speaking
+    ? "state-speaking"
+    : listening
+    ? "state-listening"
+    : "state-idle";
+
   return (
     <div ref={mountRef} className="orb-canvas-wrap">
       <canvas ref={canvasRef} />
+      <div className={`ai-text-overlay ${aiStateClass}`} aria-hidden="true">
+        <div className="ai-text-main">AI</div>
+        <div className="ai-text-sub">LedgerFlow Assistant</div>
+      </div>
     </div>
   );
 }
+
 
 function SystemOrb({
   phase,
