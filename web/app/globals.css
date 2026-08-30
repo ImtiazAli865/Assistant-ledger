@@ -456,12 +456,6 @@ h1 {
   display: block;
 }
 
-.node-label {
-  fill: #8b96ad;
-  font-size: 9px;
-  font-family: Arial, Helvetica, sans-serif;
-}
-
 .node-curve {
   fill: none;
   stroke-width: 1.5;
@@ -470,7 +464,7 @@ h1 {
 
 .node-curve.active {
   opacity: 0.95;
-  stroke-width: 2.5;
+  stroke-width: 3;
 }
 
 .tool-pulse {
@@ -478,8 +472,328 @@ h1 {
 }
 
 .tool-pulse.visible {
-  opacity: 0.8;
+  opacity: 0.9;
   offset-distance: 60%;
+  filter: drop-shadow(0 0 4px currentColor);
+}
+
+/* Hub connection-node cards (Ledger/Balance/Payments/Reports) — HTML content
+   inside an SVG <foreignObject>, so each card shares the exact same
+   coordinate space as the curve it's anchored to. */
+.station-card {
+  --float-duration: 3s;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2px;
+  padding: 5px 7px;
+  border-radius: 14px;
+  background: rgba(5, 15, 30, 0.7);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid var(--card-color);
+  box-shadow: 0 0 10px 1px var(--card-color), inset 0 0 10px rgba(0, 0, 0, 0.35);
+  opacity: 0.85;
+  transition: opacity 0.4s ease, box-shadow 0.4s ease, filter 0.4s ease;
+}
+
+.station-card.idle {
+  opacity: 0.6;
+  --float-duration: 4.5s;
+}
+
+.station-card.active {
+  opacity: 1;
+  filter: brightness(1.3);
+  box-shadow: 0 0 22px 5px var(--card-color), inset 0 0 14px rgba(0, 0, 0, 0.25);
+}
+
+.station-card.flash {
+  opacity: 1;
+}
+
+.station-card-corner {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--card-color);
+  filter: drop-shadow(0 0 3px var(--card-color));
+  pointer-events: none;
+}
+
+.station-card-corner.tl {
+  top: -3px;
+  left: -3px;
+  border-right: none;
+  border-bottom: none;
+}
+
+.station-card-corner.tr {
+  top: -3px;
+  right: -3px;
+  border-left: none;
+  border-bottom: none;
+}
+
+.station-card-corner.bl {
+  bottom: -3px;
+  left: -3px;
+  border-right: none;
+  border-top: none;
+}
+
+.station-card-corner.br {
+  bottom: -3px;
+  right: -3px;
+  border-left: none;
+  border-top: none;
+}
+
+.station-card-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 0 auto;
+  opacity: 0.85;
+}
+
+.station-card-icon {
+  font-size: 9px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.station-card-name {
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  font-family: Arial, Helvetica, sans-serif;
+  color: #e4e8f2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.station-card-visual {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.station-card-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.station-card-value {
+  font-size: 9.5px;
+  font-weight: 800;
+  font-family: Arial, Helvetica, sans-serif;
+  color: var(--card-color);
+  text-shadow: 0 0 6px var(--card-color);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.station-card-spinner {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.3);
+  border-top-color: var(--card-color);
+}
+
+/* --- Ledger: two-page book with a page flipping right → left --- */
+.ledger-book {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  perspective: 220px;
+}
+
+.ledger-page {
+  flex: 1 1 50%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  background: linear-gradient(180deg, #0c1f3d, #081527);
+}
+
+.ledger-page-left {
+  border-radius: 4px 0 0 4px;
+  border-right: 1px solid rgba(92, 200, 242, 0.25);
+}
+
+.ledger-page-right {
+  border-radius: 0 4px 4px 0;
+}
+
+.ledger-page span {
+  display: block;
+  height: 1.5px;
+  border-radius: 1px;
+  background: rgba(92, 200, 242, 0.55);
+}
+
+.ledger-page span:nth-child(2) {
+  width: 80%;
+}
+
+.ledger-page span:nth-child(3) {
+  width: 55%;
+}
+
+.ledger-flip {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 50%;
+  height: 100%;
+  border-radius: 0 4px 4px 0;
+  background: linear-gradient(180deg, #123059, #0a1c38);
+  box-shadow: -2px 0 6px rgba(0, 0, 0, 0.35);
+  transform-origin: left center;
+  backface-visibility: hidden;
+}
+
+.ledger-flip-b {
+  animation-delay: 1.25s;
+}
+
+/* --- Balance: coins falling, turning to a checkmark at zero balance --- */
+.balance-coins {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.coin {
+  position: absolute;
+  top: -18%;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 6px;
+  font-weight: 800;
+  font-family: Arial, Helvetica, sans-serif;
+  color: #6b4b06;
+  background: radial-gradient(circle at 35% 30%, #ffe89a, #d9a916 70%, #b8860b);
+  box-shadow: 0 0 4px rgba(255, 210, 90, 0.7);
+}
+
+.coin::before {
+  content: "Rs";
+  font-size: 5px;
+}
+
+.coin.c1 {
+  left: 4%;
+  --rot: -16deg;
+}
+
+.coin.c2 {
+  left: 24%;
+  --rot: 10deg;
+}
+
+.coin.c3 {
+  left: 46%;
+  --rot: -8deg;
+}
+
+.coin.c4 {
+  left: 66%;
+  --rot: 14deg;
+}
+
+.coin.c5 {
+  left: 84%;
+  --rot: -12deg;
+}
+
+.balance-coins.zero .coin {
+  background: radial-gradient(circle at 35% 30%, #baf7cf, #4fd67a 70%, #2f9e57);
+  box-shadow: 0 0 4px rgba(79, 214, 122, 0.7);
+  color: #0c3d1e;
+}
+
+.balance-coins.zero .coin::before {
+  content: "✓";
+  font-size: 7px;
+}
+
+/* --- Payments: staggered vertical bar chart --- */
+.payment-bars {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 2px;
+  box-sizing: border-box;
+}
+
+.bar {
+  flex: 1 1 0;
+  height: 6%;
+  border-radius: 2px 2px 0 0;
+  background: linear-gradient(180deg, #ffe08a, #f2c14f 60%, #b9860b);
+  box-shadow: 0 0 5px rgba(242, 193, 79, 0.7);
+  transform-origin: bottom;
+}
+
+/* --- Reports: self-drawing stock-style line chart --- */
+.reports-chart {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.reports-area {
+  fill: rgba(185, 140, 242, 0.18);
+  stroke: none;
+}
+
+.reports-line {
+  fill: none;
+  stroke: #b98cf2;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 3px #b98cf2);
+  stroke-dasharray: 133;
+  stroke-dashoffset: 133;
+}
+
+.reports-dot {
+  fill: #e7d6ff;
+  filter: drop-shadow(0 0 4px #b98cf2);
+  opacity: 0;
+  offset-path: path("M0,40 L12,30 L24,36 L36,18 L48,26 L60,12 L72,20 L84,8 L100,16");
+  offset-rotate: 0deg;
 }
 
 .orb-canvas-col {
@@ -622,6 +936,245 @@ h1 {
 @media (prefers-reduced-motion: no-preference) {
   .node-curve {
     transition: opacity 0.4s ease, stroke-width 0.4s ease;
+  }
+
+  .station-card {
+    animation: card-float var(--float-duration) ease-in-out infinite;
+  }
+
+  .station-card.active {
+    animation: card-float var(--float-duration) ease-in-out infinite, card-pulse-border 0.6s ease-in-out infinite;
+  }
+
+  .station-card-spinner {
+    animation: card-spin 0.7s linear infinite;
+  }
+
+  @keyframes card-float {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-4px);
+    }
+  }
+
+  @keyframes card-pulse-border {
+    0%,
+    100% {
+      border-color: var(--card-color);
+      box-shadow: 0 0 22px 5px var(--card-color), inset 0 0 14px rgba(0, 0, 0, 0.25);
+    }
+    50% {
+      border-color: #ffffff;
+      box-shadow: 0 0 34px 9px var(--card-color), inset 0 0 14px rgba(0, 0, 0, 0.15);
+    }
+  }
+
+  @keyframes card-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  /* Station visuals — each runs continuously, then doubles speed while its
+     tool is actively running (.station-card.active). */
+  .ledger-flip {
+    animation: ledger-flip 2.5s ease-in-out infinite;
+  }
+
+  .station-card.active .ledger-flip {
+    animation-duration: 1.25s;
+  }
+
+  @keyframes ledger-flip {
+    0% {
+      transform: rotateY(0deg);
+      opacity: 1;
+    }
+    40% {
+      transform: rotateY(-160deg);
+      opacity: 1;
+    }
+    50%,
+    100% {
+      transform: rotateY(-180deg);
+      opacity: 0;
+    }
+  }
+
+  .coin {
+    animation: coin-fall linear infinite;
+    animation-duration: var(--fall-duration, 2.2s);
+  }
+
+  .coin.c1 {
+    --fall-duration: 2s;
+    animation-delay: 0s;
+  }
+
+  .coin.c2 {
+    --fall-duration: 2.4s;
+    animation-delay: 0.5s;
+  }
+
+  .coin.c3 {
+    --fall-duration: 1.8s;
+    animation-delay: 1s;
+  }
+
+  .coin.c4 {
+    --fall-duration: 2.6s;
+    animation-delay: 0.3s;
+  }
+
+  .coin.c5 {
+    --fall-duration: 2.1s;
+    animation-delay: 1.4s;
+  }
+
+  .station-card.active .coin {
+    animation-duration: calc(var(--fall-duration, 2.2s) / 2);
+  }
+
+  @keyframes coin-fall {
+    0% {
+      top: -18%;
+      opacity: 0;
+      transform: rotate(0deg);
+    }
+    12% {
+      opacity: 1;
+    }
+    85% {
+      opacity: 1;
+    }
+    100% {
+      top: 105%;
+      opacity: 0;
+      transform: rotate(var(--rot, 20deg));
+    }
+  }
+
+  .bar {
+    animation-name: bar-grow;
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: infinite;
+  }
+
+  .bar.b1 {
+    animation-duration: 1.6s;
+    animation-delay: 0s;
+  }
+
+  .bar.b2 {
+    animation-duration: 2s;
+    animation-delay: 0.2s;
+  }
+
+  .bar.b3 {
+    animation-duration: 1.3s;
+    animation-delay: 0.4s;
+  }
+
+  .bar.b4 {
+    animation-duration: 1.9s;
+    animation-delay: 0.1s;
+  }
+
+  .bar.b5 {
+    animation-duration: 1.5s;
+    animation-delay: 0.3s;
+  }
+
+  .station-card.active .bar {
+    animation-duration: 0.8s;
+  }
+
+  @keyframes bar-grow {
+    0%,
+    100% {
+      height: 6%;
+    }
+    50% {
+      height: 92%;
+    }
+  }
+
+  .reports-line {
+    animation: reports-draw 3s ease-in-out infinite;
+  }
+
+  .reports-dot {
+    animation: reports-dot-travel 3s ease-in-out infinite;
+  }
+
+  .station-card.active .reports-line,
+  .station-card.active .reports-dot {
+    animation-duration: 1.5s;
+  }
+
+  @keyframes reports-draw {
+    0% {
+      stroke-dashoffset: 133;
+    }
+    70%,
+    100% {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes reports-dot-travel {
+    0% {
+      offset-distance: 0%;
+      opacity: 0;
+    }
+    5% {
+      opacity: 1;
+    }
+    70% {
+      offset-distance: 100%;
+      opacity: 1;
+    }
+    85%,
+    100% {
+      offset-distance: 100%;
+      opacity: 0;
+    }
+  }
+
+  /* Card header/value text swaps (default ↔ tool-driven content) fade in
+     instead of popping, by remounting on a `key` change and animating in. */
+  .fade-text {
+    animation: content-fade 0.3s ease;
+  }
+
+  @keyframes content-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  /* Brief green success flash on a card after e.g. add_payment resolves. */
+  .station-card.flash {
+    animation: card-float var(--float-duration) ease-in-out infinite, card-success-flash 0.9s ease-out;
+  }
+
+  @keyframes card-success-flash {
+    0% {
+      box-shadow: 0 0 10px 1px var(--card-color), inset 0 0 10px rgba(0, 0, 0, 0.35);
+    }
+    30% {
+      box-shadow: 0 0 30px 10px #4fd67a, inset 0 0 14px rgba(0, 0, 0, 0.2);
+      border-color: #4fd67a;
+    }
+    100% {
+      box-shadow: 0 0 10px 1px var(--card-color), inset 0 0 10px rgba(0, 0, 0, 0.35);
+    }
   }
 
   .status-label-html {
@@ -785,7 +1338,7 @@ h1 {
   position: relative;
   width: 100%;
   flex: 24 1 0;
-  min-height: 180px;
+  min-height: 320px;
   border: 1px solid #4b5262;
   border-radius: 8px;
   overflow: hidden;
@@ -835,199 +1388,50 @@ h1 {
   background: linear-gradient(to left, transparent 0%, #1c2029 100%);
 }
 
-.room-fill {
-  fill: #2c3140;
+/* Isometric scene: every wall, desk, cabinet, chair etc. is a 3-faced
+   IsoBox (see page.tsx) that sets --iso-color on its <g> and lets these
+   three shared face classes light it — top brightest, left medium, right
+   darkest — so any new prop gets a correct-looking iso shading for free. */
+.iso-face {
+  fill: var(--iso-color);
+  stroke: rgba(10, 12, 18, 0.35);
+  stroke-width: 0.6;
+  stroke-linejoin: round;
 }
 
-.tile-line {
-  fill: none;
-  stroke: #aab4c4;
-  stroke-opacity: 0.1;
-  stroke-width: 1;
+.iso-face-top {
+  filter: brightness(1.16);
 }
 
-.wall {
-  fill: #6b7694;
-  stroke: #3a4152;
-  stroke-width: 1;
+.iso-face-left {
+  filter: brightness(0.82);
 }
 
-.wall-outer {
-  fill: none;
-  stroke: #6b7694;
-  stroke-width: 6;
+.iso-face-right {
+  filter: brightness(0.6);
+}
+
+.floor-tile {
+  stroke: rgba(10, 12, 18, 0.25);
+  stroke-width: 0.5;
+}
+
+.desk-shadow,
+.floor-shadow {
+  fill: #000;
+  opacity: 0.32;
 }
 
 .room-label {
-  fill: #7b869e;
-  font-size: 11px;
-  font-family: Arial, Helvetica, sans-serif;
-  letter-spacing: 0.5px;
-}
-
-/* Desks */
-
-.desk-top {
-  fill: #3d4a63;
-  stroke: #232838;
-  stroke-width: 1;
-}
-
-.desk-leg {
-  fill: #232838;
-}
-
-.monitor-frame {
-  fill: #171a21;
-}
-
-.chair {
-  fill: #414b60;
-  stroke: #232838;
-  stroke-width: 1;
-}
-
-.papers {
-  fill: #e8e4da;
-  stroke: #c9c4b6;
-  stroke-width: 0.5;
-}
-
-.papers-2 {
-  fill: #d3cdbb;
-  stroke: #c9c4b6;
-  stroke-width: 0.5;
-}
-
-.mug-body {
-  fill: #d9605a;
-}
-
-.mug-handle {
-  fill: none;
-  stroke: #d9605a;
-  stroke-width: 2;
-}
-
-/* Filing cabinets */
-
-.cabinet-body {
-  fill: #525d75;
-  stroke: #2f3546;
-  stroke-width: 1;
-}
-
-.cabinet-highlight {
-  fill: #5c6a8a;
-  stroke: #7b869e;
-}
-
-.cabinet-drawer-line {
-  stroke: #2f3546;
-  stroke-width: 1;
-}
-
-.cabinet-handle {
   fill: #c7ccd6;
-}
-
-/* Shelves */
-
-.shelf {
-  fill: #464f63;
-  stroke: #2f3546;
-  stroke-width: 1;
-}
-
-.shelf-line {
-  stroke: #2f3546;
-  stroke-width: 1;
-}
-
-.shelf-item {
-  fill: #7b869e;
-}
-
-/* Plants + water cooler */
-
-.plant-pot {
-  fill: #6b4a34;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: Arial, Helvetica, sans-serif;
+  letter-spacing: 0.6px;
 }
 
 .plant-leaf {
   fill: #4c8c5c;
-}
-
-.cooler-body {
-  fill: #7fa8c9;
-}
-
-.cooler-base {
-  fill: #4c6f8c;
-}
-
-/* Printer */
-
-.printer-body {
-  fill: #4a5268;
-  stroke: #2f3546;
-  stroke-width: 1;
-}
-
-.printer-tray {
-  fill: #38404f;
-}
-
-.printer-paper {
-  fill: #e8e4da;
-}
-
-.printer-light {
-  fill: #5fd67a;
-}
-
-/* Rug */
-
-.rug {
-  fill: #4a5568;
-  opacity: 0.45;
-}
-
-.rug-inner {
-  fill: none;
-  stroke: #6b7694;
-  stroke-width: 1.5;
-  opacity: 0.5;
-}
-
-/* Wall posters + clock */
-
-.poster {
-  fill: #3a4152;
-  stroke: #7b869e;
-  stroke-width: 1;
-}
-
-.poster-line {
-  stroke: #7b869e;
-  stroke-width: 1.5;
-}
-
-.clock-face {
-  fill: #3a4152;
-  stroke: #7b869e;
-  stroke-width: 1.5;
-}
-
-.clock-hand {
-  stroke: #c6cee0;
-  stroke-width: 1.5;
-  stroke-linecap: round;
-}
-
-.cooler-jug {
-  fill: #bfe0f2;
-  opacity: 0.85;
 }
 
 /* Speech bubble */
@@ -1062,7 +1466,8 @@ h1 {
 
 .pixel-char .shadow {
   fill: #000;
-  opacity: 0.28;
+  opacity: 0.35;
+  rx: 17;
 }
 
 .pixel-char .foot {
@@ -1139,7 +1544,7 @@ h1 {
     transform: translateY(0);
   }
   to {
-    transform: translateY(1px);
+    transform: translateY(2.5px);
   }
 }
 

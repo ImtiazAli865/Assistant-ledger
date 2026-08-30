@@ -134,3 +134,46 @@ export async function getBalance(): Promise<string> {
   );
   return lines.join("\n");
 }
+
+export type LedgerStats = {
+  entriesCount: number;
+  unpaidBalance: number;
+  totalPaid: number;
+  workersCount: number;
+};
+
+// Single-pass stats for the hub cards (Ledger/Balance/Payments/Reports),
+// computed from one entries+payments read rather than reusing the
+// per-worker helpers above (which would each re-fetch the same collections).
+export async function getStats(): Promise<LedgerStats> {
+  const [entries, payments] = await Promise.all([loadEntries(), loadPayments()]);
+
+  const workByWorker = new Map<string, number>();
+  for (const e of entries) {
+    const key = e.worker || "";
+    const total = e.total ?? e.pieces * e.rate;
+    workByWorker.set(key, (workByWorker.get(key) || 0) + total);
+  }
+
+  const paidByWorker = new Map<string, number>();
+  let totalPaid = 0;
+  for (const p of payments) {
+    const key = p.worker || "";
+    const amount = Number(p.amount) || 0;
+    paidByWorker.set(key, (paidByWorker.get(key) || 0) + amount);
+    totalPaid += amount;
+  }
+
+  const workers = new Set([...workByWorker.keys(), ...paidByWorker.keys()]);
+  let unpaidBalance = 0;
+  for (const w of workers) {
+    unpaidBalance += (workByWorker.get(w) || 0) - (paidByWorker.get(w) || 0);
+  }
+
+  return {
+    entriesCount: entries.length,
+    unpaidBalance,
+    totalPaid,
+    workersCount: workers.size,
+  };
+}

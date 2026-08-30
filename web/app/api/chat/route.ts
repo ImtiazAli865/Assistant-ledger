@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { addPayment, getBalance, listWorkers, profitReport, totalPayment } from "@/lib/ledger";
+import { addPayment, listWorkers, loadBalanceRows, profitReport, totalPayment } from "@/lib/ledger";
 import { sendBalanceReportOnWhatsApp } from "@/lib/whatsapp";
 
 export const runtime = "nodejs";
@@ -86,30 +86,112 @@ andaaz mein dein — koi bullet points, tables, ya lambi number lists na banayei
 bol-chaal wale jumlon mein jawab dein. Rupees ko "Rs." se likhein.
 Jawab plain text mein dein — koi markdown (#, **, tables, bullet -) use na karein.`;
 
-async function executeTool(name: string, input: Record<string, unknown>): Promise<string> {
+// The four hub cards (Ledger/Balance/Payments/Reports) in the UI. Kept as a
+// plain string union here (rather than imported) since this route can't pull
+// in the "use client" page module — the two sides just need to agree on the
+// literal values, which STATION_KEY-shaped constants in page.tsx also use.
+type CardKey = "ledger" | "balance" | "payments" | "reports";
+
+type CardSuccessEvent =
+  | { card: "ledger"; state: "success"; worker: string | null; count: number }
+  | { card: "balance"; state: "success"; worker: string | null; amount: number }
+  | { card: "payments"; state: "success"; worker: string; amount: number }
+  | { card: "reports"; state: "success" };
+
+// Neither list_workers nor get_balance take a worker-name argument — they
+// always return everyone. To still surface "SOHAIL — 12 ENTRIES" instead of
+// just the aggregate, we check whether the user's own question names exactly
+// one of the workers the query actually returned, rather than guessing.
+function pickQueriedWorker(question: string, names: string[]): string | null {
+  const q = question.toLowerCase();
+  const matches = new Set(names.filter((n) => n && q.includes(n.toLowerCase())));
+  return matches.size === 1 ? [...matches][0] : null;
+}
+
+async function executeTool(
+  name: string,
+  input: Record<string, unknown>,
+  question: string
+): Promise<{ result: string; card?: CardSuccessEvent }> {
   switch (name) {
-    case "list_workers":
-      return JSON.stringify(await listWorkers());
-    case "total_payment":
-      return await totalPayment(String(input.name ?? ""));
-    case "profit_report":
-      return await profitReport();
-    case "add_payment":
-      return await addPayment({
-        name: String(input.name ?? ""),
+    case "list_workers": {
+      const entries = await listWorkers();
+      const names = [...new Set(entries.map((e) => e.worker).filter(Boolean))];
+      const worker = pickQueriedWorker(question, names);
+      const count = worker ? entries.filter((e) => e.worker === worker).length : entries.length;
+      return { result: JSON.stringify(entries), card: { card: "ledger", state: "success", worker, count } };
+    }
+    case "total_payment": {
+      const workerName = String(input.name ?? "");
+      const [text, rows] = await Promise.all([totalPayment(workerName), loadBalanceRows()]);
+      const row = rows.find((r) => r.worker.toLowerCase() === workerName.toLowerCase());
+      return {
+        result: text,
+        card: row ? { card: "balance", state: "success", worker: row.worker, amount: row.balance } : undefined,
+      };
+    }
+    case "profit_report": {
+      const text = await profitReport();
+      return { result: text, card: { card: "reports", state: "success" } };
+    }
+    case "add_payment": {
+      const workerName = String(input.name ?? "");
+      const pieces = Number(input.pieces ?? 0);
+      const rate = Number(input.rate ?? 0);
+      const text = await addPayment({
+        name: workerName,
         item: String(input.item ?? ""),
-        pieces: Number(input.pieces ?? 0),
-        rate: Number(input.rate ?? 0),
+        pieces,
+        rate,
         date: input.date ? String(input.date) : undefined,
       });
-    case "get_balance":
-      return await getBalance();
+      return {
+        result: text,
+        card: { card: "payments", state: "success", worker: workerName, amount: pieces * rate },
+      };
+    }
+    case "get_balance": {
+      const rows = await loadBalanceRows();
+      const worker = pickQueriedWorker(
+        question,
+        rows.map((r) => r.worker)
+      );
+      const text = rows
+        .map((r) => `${r.worker}: kaam Rs. ${r.work} - paid Rs. ${r.paid} = balance Rs. ${r.balance}`)
+        .join("\n");
+      const row = worker ? rows.find((r) => r.worker === worker) : null;
+      return {
+        result: text,
+        card: {
+          card: "balance",
+          state: "success",
+          worker: row ? row.worker : null,
+          amount: row ? row.balance : rows.reduce((sum, r) => sum + r.balance, 0),
+        },
+      };
+    }
     case "send_whatsapp_report":
-      return await sendBalanceReportOnWhatsApp();
+      return { result: await sendBalanceReportOnWhatsApp() };
     default:
-      return `Unknown tool: ${name}`;
+      return { result: `Unknown tool: ${name}` };
   }
 }
+
+const TOOL_CARD: Record<string, CardKey> = {
+  list_workers: "ledger",
+  get_balance: "balance",
+  total_payment: "balance",
+  add_payment: "payments",
+  profit_report: "reports",
+};
+
+const TOOL_LOADING_LABEL: Record<string, string> = {
+  list_workers: "FETCHING...",
+  get_balance: "FETCHING...",
+  total_payment: "CALCULATING...",
+  add_payment: "PROCESSING...",
+  profit_report: "CALCULATING...",
+};
 
 function sseEncode(data: unknown): string {
   return `data: ${JSON.stringify(data)}\n\n`;
@@ -160,12 +242,19 @@ export async function POST(request: Request) {
 
           const toolResults: Anthropic.ToolResultBlockParam[] = [];
           for (const toolUse of toolUseBlocks) {
+            const cardKey = TOOL_CARD[toolUse.name];
+            if (cardKey) {
+              send({ type: "card_update", card: cardKey, state: "loading", label: TOOL_LOADING_LABEL[toolUse.name] });
+            }
             send({ type: "status", phase: "tool", tool: toolUse.name });
             let result: string;
             try {
-              result = await executeTool(toolUse.name, toolUse.input as Record<string, unknown>);
+              const outcome = await executeTool(toolUse.name, toolUse.input as Record<string, unknown>, question);
+              result = outcome.result;
+              if (outcome.card) send({ type: "card_update", ...outcome.card });
             } catch (err) {
               result = `Error: ${err instanceof Error ? err.message : String(err)}`;
+              if (cardKey) send({ type: "card_update", card: cardKey, state: "error", label: "RETRY..." });
             }
             toolResults.push({ type: "tool_result", tool_use_id: toolUse.id, content: result });
           }

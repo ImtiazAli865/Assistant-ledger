@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { CSSProperties, ReactElement } from "react";
 import * as THREE from "three";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
@@ -12,7 +13,13 @@ type ChatEvent =
   | { type: "status"; phase: "tool"; tool: string }
   | { type: "status"; phase: "done" }
   | { type: "answer"; text: string }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  | { type: "card_update"; card: StationKey; state: "loading"; label: string }
+  | { type: "card_update"; card: StationKey; state: "error"; label: string }
+  | { type: "card_update"; card: "ledger"; state: "success"; worker: string | null; count: number }
+  | { type: "card_update"; card: "balance"; state: "success"; worker: string | null; amount: number }
+  | { type: "card_update"; card: "payments"; state: "success"; worker: string; amount: number }
+  | { type: "card_update"; card: "reports"; state: "success" };
 
 type LogEntry = { id: number; label: string };
 type Phase = "idle" | "thinking" | "tool" | "done";
@@ -406,6 +413,224 @@ const STATION_META: Record<StationKey, { label: string; color: number; hex: stri
   payments: { label: "Payments", color: 0xf2c14f, hex: "#f2c14f" },
   reports: { label: "Reports", color: 0xb98cf2, hex: "#b98cf2" },
 };
+
+const STATION_ICON: Record<StationKey, string> = {
+  ledger: "\u{1F4CB}",
+  balance: "⚖️",
+  payments: "\u{1F4B3}",
+  reports: "\u{1F4CA}",
+};
+
+const STATION_UNIT: Record<StationKey, string> = {
+  ledger: "ENTRIES",
+  balance: "UNPAID",
+  payments: "PAID",
+  reports: "WORKERS",
+};
+
+// Live counters shown on each hub card — kept in one small client-side type
+// (rather than importing lib/ledger.ts's LedgerStats) because this file is
+// "use client" and lib/ledger.ts pulls in firebase-admin, which must never
+// end up in the browser bundle.
+type LedgerStats = {
+  entriesCount: number;
+  unpaidBalance: number;
+  totalPaid: number;
+  workersCount: number;
+};
+
+function stationRawValue(key: StationKey, stats: LedgerStats | null): number | null {
+  if (!stats) return null;
+  switch (key) {
+    case "ledger":
+      return stats.entriesCount;
+    case "balance":
+      return stats.unpaidBalance;
+    case "payments":
+      return stats.totalPaid;
+    case "reports":
+      return stats.workersCount;
+  }
+}
+
+function formatStationValue(key: StationKey, n: number): string {
+  const rounded = Math.round(n).toLocaleString("en-IN");
+  return key === "balance" || key === "payments" ? `Rs. ${rounded}` : rounded;
+}
+
+const STATS_POLL_MS = 30_000;
+
+// Polls the live ledger stats every 30s for the hub cards. Server-computed
+// (via /api/stats, backed by firebase-admin) since Firestore access here
+// isn't available client-side.
+function useLedgerStats() {
+  const [stats, setStats] = useState<LedgerStats | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function load() {
+      try {
+        const res = await fetch("/api/stats", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as LedgerStats;
+        if (!cancelled) setStats(data);
+      } catch {
+        // Network hiccup — keep showing the last known values.
+      }
+    }
+
+    load();
+    const id = setInterval(load, STATS_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
+
+  return stats;
+}
+
+// Animates a displayed number toward `target` whenever it changes, so hub
+// card values count up/down instead of jumping.
+function useCountUp(target: number, durationMs = 800): number {
+  const [display, setDisplay] = useState(target);
+  const displayRef = useRef(target);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    const from = displayRef.current;
+    if (from === target) return;
+    const start = performance.now();
+
+    function tick(now: number) {
+      const t = Math.min(1, (now - start) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const value = from + (target - from) * eased;
+      displayRef.current = value;
+      setDisplay(value);
+      if (t < 1) rafRef.current = requestAnimationFrame(tick);
+    }
+
+    rafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, [target, durationMs]);
+
+  return display;
+}
+
+// Content a card shows in place of its default icon/name + live stat, driven
+// by the last tool call that targeted it (see the "card_update" SSE events
+// in /api/chat). Undefined fields fall back to the card's normal default
+// rendering, so e.g. a "loading" state can override just the header label
+// while the value row keeps showing the live stat underneath.
+type CardDynamicState = {
+  status: "loading" | "success" | "error";
+  headerLabel: string;
+  valueLabel?: string;
+  colorOverride?: string;
+  flash?: boolean;
+};
+
+const CARD_REVERT_MS = 10_000;
+const CARD_STAGE_MS = 1400;
+const CARD_DUE_COLOR = "#ff6b5c";
+
+function formatWorkerAmount(n: number): string {
+  return `Rs. ${Math.round(Math.abs(n)).toLocaleString("en-IN")}`;
+}
+
+// Tracks each card's transient "what just happened" content. A card_update
+// event both sets/refreshes the state and (re)arms a 10s-inactivity timer
+// that reverts that card to its default display — matching the other three
+// cards' idle look once nothing has queried it recently.
+function useCardDynamics() {
+  const [state, setState] = useState<Partial<Record<StationKey, CardDynamicState>>>({});
+  const revertTimers = useRef<Partial<Record<StationKey, ReturnType<typeof setTimeout>>>>({});
+  const stageTimers = useRef<Partial<Record<StationKey, ReturnType<typeof setTimeout>>>>({});
+
+  useEffect(() => {
+    const revertTimersAtMount = revertTimers.current;
+    const stageTimersAtMount = stageTimers.current;
+    return () => {
+      Object.values(revertTimersAtMount).forEach((id) => id && clearTimeout(id));
+      Object.values(stageTimersAtMount).forEach((id) => id && clearTimeout(id));
+    };
+  }, []);
+
+  function set(card: StationKey, next: CardDynamicState | null) {
+    setState((prev) => ({ ...prev, [card]: next ?? undefined }));
+
+    const prevRevert = revertTimers.current[card];
+    if (prevRevert) clearTimeout(prevRevert);
+    if (next) {
+      revertTimers.current[card] = setTimeout(() => {
+        setState((prev) => ({ ...prev, [card]: undefined }));
+      }, CARD_REVERT_MS);
+    }
+  }
+
+  function setStaged(card: StationKey, first: CardDynamicState, second: CardDynamicState) {
+    set(card, first);
+    const prevStage = stageTimers.current[card];
+    if (prevStage) clearTimeout(prevStage);
+    stageTimers.current[card] = setTimeout(() => set(card, second), CARD_STAGE_MS);
+  }
+
+  function handle(event: Extract<ChatEvent, { type: "card_update" }>) {
+    if (event.state === "loading") {
+      set(event.card, { status: "loading", headerLabel: event.label });
+      return;
+    }
+    if (event.state === "error") {
+      set(event.card, { status: "error", headerLabel: event.label, colorOverride: STATION_META.payments.hex });
+      return;
+    }
+    switch (event.card) {
+      case "ledger": {
+        const header = event.worker ? event.worker.toUpperCase() : "ALL WORKERS";
+        set("ledger", { status: "success", headerLabel: header, valueLabel: `${event.count} ENTRIES` });
+        break;
+      }
+      case "balance": {
+        const header = event.worker ? event.worker.toUpperCase() : "ALL WORKERS";
+        const due = event.amount > 0;
+        set("balance", {
+          status: "success",
+          headerLabel: header,
+          valueLabel: due ? `${formatWorkerAmount(event.amount)} DUE` : "Rs. 0 UNPAID",
+          colorOverride: due ? CARD_DUE_COLOR : STATION_META.balance.hex,
+        });
+        break;
+      }
+      case "payments": {
+        setStaged(
+          "payments",
+          { status: "success", headerLabel: "PAYMENT ADDED", flash: true },
+          {
+            status: "success",
+            headerLabel: event.worker.toUpperCase(),
+            valueLabel: `${formatWorkerAmount(event.amount)} ✓`,
+          }
+        );
+        break;
+      }
+      case "reports": {
+        setStaged(
+          "reports",
+          { status: "success", headerLabel: "REPORT READY ✓" },
+          { status: "success", headerLabel: "FINALIZED ✓", colorOverride: STATION_META.balance.hex }
+        );
+        break;
+      }
+    }
+  }
+
+  return { cardDynamics: state, handleCardUpdate: handle };
+}
 
 const TOOL_STATION: Record<string, StationKey> = {
   list_workers: "ledger",
@@ -899,23 +1124,149 @@ function ThreeOrb({
 }
 
 
+// Glassmorphism card rendered inside a hub-line <foreignObject>, so it lives
+// in the exact same coordinate space as the curve it's anchored to.
+function StationCard({
+  stationKey,
+  meta,
+  rawValue,
+  isActive,
+  systemIdle,
+  floatDelay,
+  dynamic,
+}: {
+  stationKey: StationKey;
+  meta: { label: string; hex: string };
+  rawValue: number | null;
+  isActive: boolean;
+  systemIdle: boolean;
+  floatDelay: number;
+  dynamic?: CardDynamicState;
+}) {
+  const displayValue = useCountUp(rawValue ?? 0);
+  const formatted = rawValue === null ? "—" : formatStationValue(stationKey, displayValue);
+  const isZeroBalance = stationKey === "balance" && rawValue === 0;
+  const headerLabel = dynamic?.headerLabel ?? meta.label.toUpperCase();
+  const valueLabel = dynamic?.valueLabel ?? `${formatted} ${STATION_UNIT[stationKey]}`;
+  const cardColor = dynamic?.colorOverride ?? meta.hex;
+
+  return (
+    <div
+      className={`station-card${isActive ? " active" : ""}${!isActive && systemIdle ? " idle" : ""}${
+        dynamic?.flash ? " flash" : ""
+      }`}
+      style={{ "--card-color": cardColor, animationDelay: `${floatDelay}s` } as React.CSSProperties}
+    >
+      <span className="station-card-corner tl" aria-hidden="true" />
+      <span className="station-card-corner tr" aria-hidden="true" />
+      <span className="station-card-corner bl" aria-hidden="true" />
+      <span className="station-card-corner br" aria-hidden="true" />
+      <div className="station-card-top">
+        <span className="station-card-icon" aria-hidden="true">
+          {STATION_ICON[stationKey]}
+        </span>
+        <span key={headerLabel} className="station-card-name fade-text">
+          {headerLabel}
+        </span>
+      </div>
+      <div className="station-card-visual">
+        <StationVisual stationKey={stationKey} isZeroBalance={isZeroBalance} />
+      </div>
+      <div className="station-card-bottom">
+        <span key={valueLabel} className="station-card-value fade-text">
+          {valueLabel}
+        </span>
+        {(isActive || dynamic?.status === "loading") && <span className="station-card-spinner" aria-hidden="true" />}
+      </div>
+    </div>
+  );
+}
+
+// Mini per-station illustration filling the card's top half. Pure CSS
+// keyframe animation (plus a small static-path SVG for the reports line) —
+// no JS-driven animation, so it costs nothing beyond a repaint.
+const REPORTS_CHART_D = "M0,40 L12,30 L24,36 L36,18 L48,26 L60,12 L72,20 L84,8 L100,16";
+
+function StationVisual({
+  stationKey,
+  isZeroBalance,
+}: {
+  stationKey: StationKey;
+  isZeroBalance: boolean;
+}) {
+  switch (stationKey) {
+    case "ledger":
+      return (
+        <div className="ledger-book" aria-hidden="true">
+          <div className="ledger-page ledger-page-left">
+            <span />
+            <span />
+            <span />
+          </div>
+          <div className="ledger-page ledger-page-right">
+            <span />
+            <span />
+            <span />
+          </div>
+          <div className="ledger-flip ledger-flip-a" />
+          <div className="ledger-flip ledger-flip-b" />
+        </div>
+      );
+    case "balance":
+      return (
+        <div className={`balance-coins${isZeroBalance ? " zero" : ""}`} aria-hidden="true">
+          <span className="coin c1" />
+          <span className="coin c2" />
+          <span className="coin c3" />
+          <span className="coin c4" />
+          <span className="coin c5" />
+        </div>
+      );
+    case "payments":
+      return (
+        <div className="payment-bars" aria-hidden="true">
+          <span className="bar b1" />
+          <span className="bar b2" />
+          <span className="bar b3" />
+          <span className="bar b4" />
+          <span className="bar b5" />
+        </div>
+      );
+    case "reports":
+      return (
+        <svg className="reports-chart" viewBox="0 0 100 50" preserveAspectRatio="none" aria-hidden="true">
+          <path className="reports-area" d={`${REPORTS_CHART_D} L100,50 L0,50 Z`} />
+          <path className="reports-line" d={REPORTS_CHART_D} />
+          <circle className="reports-dot" r={2.2} />
+        </svg>
+      );
+  }
+}
+
+const STATION_CARD_W = 112;
+const STATION_CARD_H = 54;
+
 function SystemOrb({
   phase,
   tool,
   listening,
   speaking,
   micLevelRef,
+  cardDynamics,
 }: {
   phase: Phase;
   tool: string | null;
   listening: boolean;
   speaking: boolean;
   micLevelRef: React.RefObject<number>;
+  cardDynamics: Partial<Record<StationKey, CardDynamicState>>;
 }) {
   const active = phase === "thinking" || phase === "tool" || listening || speaking;
   const toolActive = phase === "tool";
   const activeStation = toolActive && tool ? TOOL_STATION[tool] ?? null : null;
   const statusLabel = speaking ? "SPEAKING" : listening ? "LISTENING" : active ? "THINKING" : "SYSTEM ACTIVE";
+  const stats = useLedgerStats();
+  const systemIdle = !active;
 
   return (
     <div className="system-orb">
@@ -939,13 +1290,26 @@ function SystemOrb({
             return (
               <g key={key}>
                 <path className={`node-curve${isActive ? " active" : ""}`} d={d} stroke={meta.hex} />
-                <circle className="node-dot" cx={30} cy={y} r={4} fill={meta.hex} />
-                <text className="node-label" x={22} y={y + 3} textAnchor="end">
-                  {meta.label}
-                </text>
                 {isActive && (
                   <circle className="tool-pulse visible" r={3} fill={meta.hex} style={{ offsetPath: `path('${d}')` }} />
                 )}
+                <foreignObject
+                  x={30 - STATION_CARD_W / 2}
+                  y={y - STATION_CARD_H / 2}
+                  width={STATION_CARD_W}
+                  height={STATION_CARD_H}
+                  style={{ overflow: "visible" }}
+                >
+                  <StationCard
+                    stationKey={key}
+                    meta={meta}
+                    rawValue={stationRawValue(key, stats)}
+                    isActive={isActive}
+                    systemIdle={systemIdle}
+                    floatDelay={i * 0.6}
+                    dynamic={cardDynamics[key]}
+                  />
+                </foreignObject>
               </g>
             );
           })}
@@ -968,13 +1332,26 @@ function SystemOrb({
             return (
               <g key={key}>
                 <path className={`node-curve${isActive ? " active" : ""}`} d={d} stroke={meta.hex} />
-                <circle className="node-dot" cx={HUB_VIEWBOX_W - 30} cy={y} r={4} fill={meta.hex} />
-                <text className="node-label" x={HUB_VIEWBOX_W - 22} y={y + 3} textAnchor="start">
-                  {meta.label}
-                </text>
                 {isActive && (
                   <circle className="tool-pulse visible" r={3} fill={meta.hex} style={{ offsetPath: `path('${d}')` }} />
                 )}
+                <foreignObject
+                  x={HUB_VIEWBOX_W - 30 - STATION_CARD_W / 2}
+                  y={y - STATION_CARD_H / 2}
+                  width={STATION_CARD_W}
+                  height={STATION_CARD_H}
+                  style={{ overflow: "visible" }}
+                >
+                  <StationCard
+                    stationKey={key}
+                    meta={meta}
+                    rawValue={stationRawValue(key, stats)}
+                    isActive={isActive}
+                    systemIdle={systemIdle}
+                    floatDelay={1.2 + i * 0.6}
+                    dynamic={cardDynamics[key]}
+                  />
+                </foreignObject>
               </g>
             );
           })}
@@ -984,124 +1361,179 @@ function SystemOrb({
   );
 }
 
-// --- Pixel-art office scene ----------------------------------------------
+// --- Isometric office scene -----------------------------------------------
 //
-// A top-down, retro-game-style office (hand-drawn SVG, no external sprite
-// assets) with four walled rooms — one per station — connected by an open
-// aisle. Each room has a seated worker at a desk; a single teal "assistant"
-// character walks the aisle to whichever room's tool is currently running
-// and pops a speech bubble with what it's doing, mirroring the hub above.
+// A hand-built 2:1 isometric office (hand-drawn SVG, no external sprite
+// assets or CSS 3D hacks — every wall/desk/gate is a real 3-face box
+// projected from a floor grid), viewed close-up from above like a dollhouse
+// cutaway. A separate reception ("Main Office") bay carries the building's
+// entry gate; each of the four department cabins is its own enclosed room
+// with a doorway (posts + lintel, no solid door-side wall, so the room
+// stays visible) opening onto a shared corridor. Each cabin has a seated
+// worker at a desk; a single teal "assistant" character walks the corridor
+// to whichever cabin's tool is currently running and pops a speech bubble
+// with what it's doing, mirroring the hub above.
 
 type Point = { x: number; y: number };
+type GridPoint = { gx: number; gy: number };
 type HairStyle = "cap" | "spiky" | "ponytail" | "fringe";
 
 // Must match the .pixel-char { transition: transform ... } duration in globals.css.
 const WALK_DURATION_MS = 900;
 
-function Desk({ x, y, screenColor = "#4fd67a" }: Point & { screenColor?: string }) {
+// --- Isometric projection --------------------------------------------------
+// (gx, gy) is a position on the floor grid (gx = across the row of bays,
+// gy = depth into a bay); gz is height in screen pixels. The projection is
+// linear, so animating a straight-line grid move (what the walk transition
+// already does, via CSS transform) always renders as a straight diagonal
+// on screen — no per-frame math needed beyond this function. Tiles are
+// large and the SVG viewBox is cropped tight to the building's footprint
+// (see the <svg viewBox> below) so the scene reads as zoomed-in from above,
+// not a small distant model.
+const TILE_W = 32;
+const TILE_H = 16;
+const ORIGIN_X = 366;
+const ORIGIN_Y = 90;
+const WALL_H = 55;
+const DOOR_POST_H = 30;
+const GATE_POST_H = 75;
+
+function iso(gx: number, gy: number, gz = 0): Point {
+  return { x: ORIGIN_X + (gx - gy) * TILE_W, y: ORIGIN_Y + (gx + gy) * TILE_H - gz };
+}
+
+function pts(...ps: Point[]): string {
+  return ps.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+}
+
+// A single box on the floor grid: footprint [gx,gx+wx] x [gy,gy+wy], rising
+// wz px from gz. Renders its 3 visible faces (top, front-left, front-right);
+// each gets the same --iso-color, shaded by the .iso-face-* CSS classes, so
+// any new prop looks correctly lit just by picking a base color.
+function IsoBox({
+  gx,
+  gy,
+  gz = 0,
+  wx,
+  wy,
+  wz,
+  color,
+  leftColor,
+}: GridPoint & { gz?: number; wx: number; wy: number; wz: number; color: string; leftColor?: string }) {
+  const T00 = iso(gx, gy, gz + wz);
+  const T10 = iso(gx + wx, gy, gz + wz);
+  const T01 = iso(gx, gy + wy, gz + wz);
+  const T11 = iso(gx + wx, gy + wy, gz + wz);
+  const B01 = iso(gx, gy + wy, gz);
+  const B11 = iso(gx + wx, gy + wy, gz);
+  const B10 = iso(gx + wx, gy, gz);
   return (
-    <g>
-      <rect className="desk-leg" x={x - 28} y={y + 22} width={6} height={12} />
-      <rect className="desk-leg" x={x + 22} y={y + 22} width={6} height={12} />
-      <rect className="desk-top" x={x - 32} y={y + 8} width={64} height={26} rx={2} />
-      <rect className="monitor-frame" x={x - 12} y={y - 10} width={24} height={18} rx={2} />
-      <rect className="monitor-screen" x={x - 9} y={y - 7} width={18} height={12} fill={screenColor} />
-      <rect className="papers papers-2" x={x - 27} y={y + 11} width={13} height={9} rx={1} />
-      <rect className="papers" x={x - 26} y={y + 13} width={13} height={9} rx={1} />
-      <rect className="mug-body" x={x + 16} y={y + 15} width={8} height={8} rx={2} />
-      <path className="mug-handle" d={`M ${x + 24},${y + 17} q4,0 4,3 q0,3 -4,3`} />
+    <g style={{ "--iso-color": color } as CSSProperties}>
+      <polygon
+        className="iso-face iso-face-left"
+        points={pts(B01, B11, T11, T01)}
+        style={leftColor ? { fill: leftColor } : undefined}
+      />
+      <polygon className="iso-face iso-face-right" points={pts(B11, B10, T10, T11)} />
+      <polygon className="iso-face iso-face-top" points={pts(T00, T10, T11, T01)} />
     </g>
   );
 }
 
-function Chair({ x, y }: Point) {
-  return <rect className="chair" x={x - 9} y={y + 10} width={18} height={14} rx={3} />;
-}
-
-function FilingCabinet({ x, y, highlight = false }: Point & { highlight?: boolean }) {
+// A desk topped with an open laptop: a flat keyboard deck lying on the
+// desk plus a thin upright screen behind it, the screen's front face lit
+// in the station's accent color so it reads as "on and working."
+function Desk({ gx, gy, accent }: GridPoint & { accent: string }) {
+  const base = iso(gx + 1, gy + 0.5);
   return (
     <g>
-      <rect className={highlight ? "cabinet-body cabinet-highlight" : "cabinet-body"} x={x} y={y} width={50} height={72} rx={2} />
-      <line className="cabinet-drawer-line" x1={x} y1={y + 24} x2={x + 50} y2={y + 24} />
-      <line className="cabinet-drawer-line" x1={x} y1={y + 48} x2={x + 50} y2={y + 48} />
-      <rect className="cabinet-handle" x={x + 21} y={y + 9} width={8} height={3} rx={1} />
-      <rect className="cabinet-handle" x={x + 21} y={y + 33} width={8} height={3} rx={1} />
-      <rect className="cabinet-handle" x={x + 21} y={y + 57} width={8} height={3} rx={1} />
+      <ellipse className="desk-shadow" cx={base.x} cy={base.y + 6} rx={30} ry={11} />
+      <IsoBox gx={gx} gy={gy} wx={2} wy={1} wz={20} color="#3d4a63" />
+      <IsoBox gx={gx + 0.55} gy={gy + 0.42} gz={20} wx={0.9} wy={0.5} wz={2.5} color="#20242e" />
+      <IsoBox gx={gx + 0.55} gy={gy + 0.38} gz={22.5} wx={0.9} wy={0.1} wz={14} color="#171a21" leftColor={accent} />
     </g>
   );
 }
 
-function Shelf({ x, y, width = 90 }: Point & { width?: number }) {
+function Chair({ gx, gy }: GridPoint) {
+  return <IsoBox gx={gx} gy={gy} wx={0.7} wy={0.7} wz={13} color="#414b60" />;
+}
+
+function FilingCabinet({ gx, gy, highlight = false }: GridPoint & { highlight?: boolean }) {
+  return <IsoBox gx={gx} gy={gy} wx={0.8} wy={0.8} wz={34} color={highlight ? "#5c6a8a" : "#525d75"} />;
+}
+
+function Shelf({ gx, gy, wx = 2.2 }: GridPoint & { wx?: number }) {
   return (
     <g>
-      <rect className="shelf" x={x} y={y} width={width} height={44} />
-      <line className="shelf-line" x1={x} y1={y + 15} x2={x + width} y2={y + 15} />
-      <line className="shelf-line" x1={x} y1={y + 30} x2={x + width} y2={y + 30} />
-      <rect className="shelf-item" x={x + 6} y={y + 3} width={8} height={10} />
-      <rect className="shelf-item" x={x + 20} y={y + 4} width={6} height={9} />
-      <rect className="shelf-item" x={x + width - 16} y={y + 18} width={9} height={10} />
-      <rect className="shelf-item" x={x + 12} y={y + 33} width={7} height={9} />
+      <IsoBox gx={gx} gy={gy} wx={wx} wy={0.55} wz={26} color="#464f63" />
+      <IsoBox gx={gx + 0.2} gy={gy - 0.32} gz={28} wx={0.5} wy={0.4} wz={7} color="#7b869e" />
+      <IsoBox gx={gx + wx - 0.75} gy={gy - 0.3} gz={28} wx={0.45} wy={0.4} wz={9} color="#5cc8f2" />
     </g>
   );
 }
 
-function Plant({ x, y }: Point) {
+function Plant({ gx, gy }: GridPoint) {
+  const top = iso(gx + 0.25, gy + 0.25, 12);
   return (
     <g>
-      <path className="plant-leaf" d={`M${x},${y} q-10,-18 -2,-24 q6,10 2,24 Z`} />
-      <path className="plant-leaf" d={`M${x},${y} q10,-20 3,-26 q-7,10 -3,26 Z`} />
-      <path className="plant-leaf" d={`M${x},${y} q0,-22 0,-28 q4,12 0,28 Z`} />
-      <rect className="plant-pot" x={x - 8} y={y} width={16} height={12} rx={2} />
+      <IsoBox gx={gx} gy={gy} wx={0.5} wy={0.5} wz={12} color="#6b4a34" />
+      <path className="plant-leaf" d={`M${top.x},${top.y} q-11,-19 -2,-26 q6,11 2,26 Z`} />
+      <path className="plant-leaf" d={`M${top.x},${top.y} q11,-21 3,-28 q-7,11 -3,28 Z`} />
+      <path className="plant-leaf" d={`M${top.x},${top.y} q1,-23 -3,-30 q6,12 3,30 Z`} />
     </g>
   );
 }
 
-function WaterCooler({ x, y }: Point) {
+function WaterCooler({ gx, gy }: GridPoint) {
   return (
     <g>
-      <rect className="cooler-base" x={x - 8} y={y + 20} width={16} height={8} rx={1} />
-      <rect className="cooler-body" x={x - 7} y={y - 6} width={14} height={26} rx={2} />
-      <rect className="cooler-jug" x={x - 6} y={y - 18} width={12} height={14} rx={5} />
+      <IsoBox gx={gx} gy={gy} wx={0.55} wy={0.55} wz={30} color="#4c6f8c" />
+      <IsoBox gx={gx + 0.05} gy={gy + 0.05} gz={30} wx={0.45} wy={0.45} wz={16} color="#bfe0f2" />
     </g>
   );
 }
 
-function Printer({ x, y }: Point) {
+function Printer({ gx, gy }: GridPoint) {
+  return <IsoBox gx={gx} gy={gy} wx={0.9} wy={0.7} wz={16} color="#4a5268" leftColor="#5fd67a" />;
+}
+
+// A doorway: two posts + a lintel on top, with an open gap between the
+// posts (no wall panel) so the room behind it always stays visible — the
+// "entry gate" every cabin gets, deliberately not a solid door that would
+// hide the worker inside.
+function DoorFrame({
+  centerGx,
+  gy,
+  postH = DOOR_POST_H,
+  gapW = 1,
+  color = "#5a6478",
+}: {
+  centerGx: number;
+  gy: number;
+  postH?: number;
+  gapW?: number;
+  color?: string;
+}) {
+  const postW = 0.16;
+  const leftPostGx = centerGx - gapW / 2 - postW;
+  const rightPostGx = centerGx + gapW / 2;
   return (
     <g>
-      <rect className="printer-body" x={x - 16} y={y - 10} width={32} height={22} rx={3} />
-      <rect className="printer-tray" x={x - 12} y={y - 16} width={24} height={8} rx={1} />
-      <rect className="printer-paper" x={x - 8} y={y - 19} width={16} height={5} rx={1} />
-      <rect className="printer-light" x={x + 6} y={y - 3} width={4} height={3} rx={1} />
+      <IsoBox gx={leftPostGx} gy={gy} wx={postW} wy={0.16} wz={postH} color={color} />
+      <IsoBox gx={rightPostGx} gy={gy} wx={postW} wy={0.16} wz={postH} color={color} />
+      <IsoBox gx={leftPostGx} gy={gy} gz={postH} wx={gapW + postW * 2} wy={0.16} wz={7} color={color} />
     </g>
   );
 }
 
-function Rug({ x, y, width, height }: Point & { width: number; height: number }) {
+// Reception counter for the Main Office bay — a long low desk, no monitor.
+function Counter({ gx, gy, wx = 2.6 }: GridPoint & { wx?: number }) {
+  const base = iso(gx + wx / 2, gy + 0.5);
   return (
     <g>
-      <rect className="rug" x={x} y={y} width={width} height={height} rx={10} />
-      <rect className="rug-inner" x={x + 8} y={y + 8} width={width - 16} height={height - 16} rx={8} />
-    </g>
-  );
-}
-
-function Poster({ x, y }: Point) {
-  return (
-    <g>
-      <rect className="poster" x={x} y={y} width={22} height={16} rx={1} />
-      <line className="poster-line" x1={x + 4} y1={y + 5} x2={x + 18} y2={y + 5} />
-      <line className="poster-line" x1={x + 4} y1={y + 9} x2={x + 14} y2={y + 9} />
-    </g>
-  );
-}
-
-function Clock({ x, y }: Point) {
-  return (
-    <g>
-      <circle className="clock-face" cx={x} cy={y} r={9} />
-      <line className="clock-hand" x1={x} y1={y} x2={x} y2={y - 5} />
-      <line className="clock-hand" x1={x} y1={y} x2={x + 4} y2={y} />
+      <ellipse className="desk-shadow" cx={base.x} cy={base.y + 6} rx={34} ry={12} />
+      <IsoBox gx={gx} gy={gy} wx={wx} wy={0.8} wz={22} color="#c9a24a" leftColor="#e2be6c" />
     </g>
   );
 }
@@ -1176,32 +1608,90 @@ function PersonRig({
   );
 }
 
-// Room layout: 4 equal rooms in a row, each divided by a wall with a door
-// gap between y=75 and y=145 — that same open band is reused as the aisle
-// the assistant walks along, so a straight horizontal move never clips a wall.
-const ROOM_BOUNDS: Record<StationKey, { start: number; end: number }> = {
-  ledger: { start: 10, end: 202 },
-  balance: { start: 208, end: 400 },
-  payments: { start: 406, end: 598 },
-  reports: { start: 604, end: 790 },
-};
-const DIVIDER_XS = [202, 400, 598];
+// Floor plan: two straight rows of rooms (not one long single-file row),
+// which is what actually keeps a 5-room building reading as a compact,
+// level structure instead of a diagonal cascade — a single row this wide
+// always drifts down-screen room by room in isometric projection, no
+// matter the tile ratio, because each successive room adds to both screen
+// x AND screen y. Back row: Main Office (holds the building's entry gate),
+// Ledger, Balance. Front row, centered under the back row and one street
+// closer to the camera: Payments, Reports. Every room is its own enclosed
+// box (back wall + a divider on each side) opening through its own
+// DoorFrame onto the street in front of its row.
+const ROOM_COLS = 4;
+const ROOM_DEPTH = 3;
+const STREET_DEPTH = 2;
 
-const WORKER_DESK: Record<StationKey, Point> = {
-  ledger: { x: 90, y: 110 },
-  balance: { x: 288, y: 110 },
-  payments: { x: 486, y: 110 },
-  reports: { x: 675, y: 110 },
+const BACK_ROW_GY = 0;
+const BACK_ROOM_DOOR_GY = BACK_ROW_GY + ROOM_DEPTH;
+const FRONT_ROW_GY = BACK_ROOM_DOOR_GY + STREET_DEPTH;
+const FRONT_ROOM_DOOR_GY = FRONT_ROW_GY + ROOM_DEPTH;
+const FRONT_STREET_END_GY = FRONT_ROOM_DOOR_GY + STREET_DEPTH;
+
+const MAIN_OFFICE_GX = 0;
+const BACK_ROW_WIDTH = ROOM_COLS * 3;
+const FRONT_ROW_WIDTH = ROOM_COLS * 2;
+// Aligned directly under Ledger + Balance (not centered under the whole back
+// row), so Main Office's own gx range stays clear in front of it — an open
+// lobby approach to the main gate instead of a department room crowding it.
+const FRONT_ROW_GX = MAIN_OFFICE_GX + ROOM_COLS;
+
+type RoomKey = "main" | StationKey;
+const ROOM_ORIGIN: Record<RoomKey, GridPoint> = {
+  main: { gx: MAIN_OFFICE_GX, gy: BACK_ROW_GY },
+  ledger: { gx: MAIN_OFFICE_GX + ROOM_COLS, gy: BACK_ROW_GY },
+  balance: { gx: MAIN_OFFICE_GX + ROOM_COLS * 2, gy: BACK_ROW_GY },
+  payments: { gx: FRONT_ROW_GX, gy: FRONT_ROW_GY },
+  reports: { gx: FRONT_ROW_GX + ROOM_COLS, gy: FRONT_ROW_GY },
+};
+const ROOM_DOOR_GY: Record<RoomKey, number> = {
+  main: BACK_ROOM_DOOR_GY,
+  ledger: BACK_ROOM_DOOR_GY,
+  balance: BACK_ROOM_DOOR_GY,
+  payments: FRONT_ROOM_DOOR_GY,
+  reports: FRONT_ROOM_DOOR_GY,
+};
+const BACK_ROW_GXS = [MAIN_OFFICE_GX, ROOM_ORIGIN.ledger.gx, ROOM_ORIGIN.balance.gx];
+const BACK_DIVIDER_GXS = BACK_ROW_GXS.slice(1);
+const FRONT_ROW_GXS = [ROOM_ORIGIN.payments.gx, ROOM_ORIGIN.reports.gx];
+const FRONT_DIVIDER_GXS = FRONT_ROW_GXS.slice(1);
+
+function roomGrid(room: RoomKey, lx: number, ly: number): GridPoint {
+  const o = ROOM_ORIGIN[room];
+  return { gx: o.gx + lx, gy: o.gy + ly };
+}
+
+const DESK_GRID: Record<StationKey, GridPoint> = {
+  ledger: roomGrid("ledger", 1, 0.3),
+  balance: roomGrid("balance", 1, 0.3),
+  payments: roomGrid("payments", 1, 0.3),
+  reports: roomGrid("reports", 1, 0.3),
 };
 
-const STATION_VISIT: Record<StationKey, Point> = {
-  ledger: { x: 155, y: 110 },
-  balance: { x: 353, y: 110 },
-  payments: { x: 551, y: 110 },
-  reports: { x: 735, y: 110 },
+const CHAIR_GRID: Record<StationKey, GridPoint> = {
+  ledger: roomGrid("ledger", 1.65, 1.55),
+  balance: roomGrid("balance", 1.65, 1.55),
+  payments: roomGrid("payments", 1.65, 1.55),
+  reports: roomGrid("reports", 1.65, 1.55),
 };
 
-const ASSISTANT_HOME_2D: Point = { x: 403, y: 110 };
+const WORKER_GRID: Record<StationKey, GridPoint> = {
+  ledger: roomGrid("ledger", 2, 1.3),
+  balance: roomGrid("balance", 2, 1.3),
+  payments: roomGrid("payments", 2, 1.3),
+  reports: roomGrid("reports", 2, 1.3),
+};
+
+const VISIT_GRID: Record<StationKey, GridPoint> = {
+  ledger: { gx: ROOM_ORIGIN.ledger.gx + 2, gy: ROOM_DOOR_GY.ledger + 1 },
+  balance: { gx: ROOM_ORIGIN.balance.gx + 2, gy: ROOM_DOOR_GY.balance + 1 },
+  payments: { gx: ROOM_ORIGIN.payments.gx + 2, gy: ROOM_DOOR_GY.payments + 1 },
+  reports: { gx: ROOM_ORIGIN.reports.gx + 2, gy: ROOM_DOOR_GY.reports + 1 },
+};
+
+const ASSISTANT_HOME_GRID: GridPoint = { gx: MAIN_OFFICE_GX + ROOM_COLS * 1.5, gy: BACK_ROOM_DOOR_GY + 1 };
+
+const RECEPTIONIST_LOOK = { skin: "#d9a066", hair: "#5a3a24", hairStyle: "ponytail" as HairStyle, pants: "#3a4152", shirt: "#c9a24a" };
 
 const WORKER_LOOKS: Record<StationKey, { skin: string; hair: string; hairStyle: HairStyle; pants: string }> = {
   ledger: { skin: "#e8b98c", hair: "#4a3222", hairStyle: "cap", pants: "#34394a" },
@@ -1217,9 +1707,47 @@ function toolBubbleText(tool: string | null): string {
   return TOOLS.find((t) => t.key === tool)?.activeLabel ?? "Working…";
 }
 
+// A checkered floor diamond per grid cell, tinted with the owning room's
+// accent color on every other tile so each bay reads as its own zone.
+function FloorTiles({ gxStart, gyStart, accent }: { gxStart: number; gyStart: number; accent: string }) {
+  const tiles: ReactElement[] = [];
+  for (let j = 0; j < ROOM_DEPTH; j++) {
+    for (let i = 0; i < ROOM_COLS; i++) {
+      const gx = gxStart + i;
+      const gy = gyStart + j;
+      const p00 = iso(gx, gy);
+      const p10 = iso(gx + 1, gy);
+      const p11 = iso(gx + 1, gy + 1);
+      const p01 = iso(gx, gy + 1);
+      const accentTile = (i + j) % 2 === 0;
+      tiles.push(
+        <polygon
+          key={`${gx}-${gy}`}
+          className="floor-tile"
+          points={pts(p00, p10, p11, p01)}
+          fill={accentTile ? accent : "#262b38"}
+          fillOpacity={accentTile ? 0.16 : 1}
+        />
+      );
+    }
+  }
+  return <>{tiles}</>;
+}
+
+// A plain (untinted) floor strip for the streets between/in front of the
+// two rows, so the corridors read as neutral shared space.
+function Street({ gx, gy, wx, wy }: GridPoint & { wx: number; wy: number }) {
+  const p00 = iso(gx, gy);
+  const p10 = iso(gx + wx, gy);
+  const p11 = iso(gx + wx, gy + wy);
+  const p01 = iso(gx, gy + wy);
+  return <polygon className="floor-tile" points={pts(p00, p10, p11, p01)} fill="#1c202b" />;
+}
+
 function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }) {
   const targetStation = phase === "tool" && tool ? TOOL_STATION[tool] ?? null : null;
-  const targetPos = targetStation ? STATION_VISIT[targetStation] : ASSISTANT_HOME_2D;
+  const targetGrid = targetStation ? VISIT_GRID[targetStation] : ASSISTANT_HOME_GRID;
+  const targetPos = iso(targetGrid.gx, targetGrid.gy);
   const targetKey = targetStation ?? "home";
 
   const [moving, setMoving] = useState(false);
@@ -1252,75 +1780,80 @@ function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }
   const bubbleText = toolBubbleText(tool);
   const pose = moving ? "walking" : targetStation ? "working" : "idle";
 
+  const receptionistPos = iso(ROOM_ORIGIN.main.gx + 2, ROOM_ORIGIN.main.gy + 1.3);
+
   return (
     <div className="office-scene">
-      <svg viewBox="0 0 800 400" preserveAspectRatio="xMidYMid meet">
-        <defs>
-          <pattern id="floor-tiles" width={24} height={24} patternUnits="userSpaceOnUse">
-            <path className="tile-line" d="M 24 0 L 0 0 0 24" />
-          </pattern>
-        </defs>
+      <svg viewBox="0 0 800 455" preserveAspectRatio="xMidYMid meet">
+        {/* streets: the aisle between the two rows, and the open ground in
+            front of the front row */}
+        <Street gx={MAIN_OFFICE_GX - 0.3} gy={BACK_ROOM_DOOR_GY} wx={BACK_ROW_WIDTH + 0.6} wy={STREET_DEPTH} />
+        <Street gx={FRONT_ROW_GX - 0.3} gy={FRONT_ROOM_DOOR_GY} wx={FRONT_ROW_WIDTH + 0.6} wy={STREET_DEPTH} />
 
-        <rect className="room-fill" x={10} y={10} width={780} height={380} rx={6} />
-        <rect x={10} y={10} width={780} height={380} rx={6} fill="url(#floor-tiles)" />
-
-        <Rug x={16} y={296} width={140} height={84} />
-
-        {/* dividing walls, each with a door gap between y=75 and y=145 */}
-        {DIVIDER_XS.map((x) => (
-          <g key={x}>
-            <rect className="wall" x={x} y={10} width={6} height={65} />
-            <rect className="wall" x={x} y={145} width={6} height={245} />
-          </g>
-        ))}
-        <rect className="wall-outer" x={10} y={10} width={780} height={380} rx={6} />
-
+        {/* floors: Main Office reception + the 4 department cabins */}
+        <FloorTiles gxStart={ROOM_ORIGIN.main.gx} gyStart={ROOM_ORIGIN.main.gy} accent="#c9a24a" />
         {STATION_ORDER.map((key) => (
-          <text
-            key={key}
-            className="room-label"
-            x={(ROOM_BOUNDS[key].start + ROOM_BOUNDS[key].end) / 2}
-            y={24}
-            textAnchor="middle"
-          >
-            {STATION_META[key].label.toUpperCase()}
-          </text>
+          <FloorTiles key={key} gxStart={ROOM_ORIGIN[key].gx} gyStart={ROOM_ORIGIN[key].gy} accent={STATION_META[key].hex} />
         ))}
 
-        {/* ledger room: directory & roster */}
-        <Poster x={30} y={40} />
-        <Shelf x={40} y={205} width={110} />
-        <Plant x={175} y={330} />
+        {/* back walls (one per row, full row width) + dividers between rooms */}
+        <IsoBox gx={MAIN_OFFICE_GX} gy={BACK_ROW_GY - 0.15} wx={BACK_ROW_WIDTH} wy={0.15} wz={WALL_H} color="#6b7694" />
+        {BACK_DIVIDER_GXS.map((gxd) => (
+          <IsoBox key={gxd} gx={gxd - 0.08} gy={BACK_ROW_GY} wx={0.16} wy={ROOM_DEPTH} wz={WALL_H} color="#6b7694" />
+        ))}
+        <IsoBox gx={FRONT_ROW_GX} gy={FRONT_ROW_GY - 0.15} wx={FRONT_ROW_WIDTH} wy={0.15} wz={WALL_H} color="#6b7694" />
+        {FRONT_DIVIDER_GXS.map((gxd) => (
+          <IsoBox key={gxd} gx={gxd - 0.08} gy={FRONT_ROW_GY} wx={0.16} wy={ROOM_DEPTH} wz={WALL_H} color="#6b7694" />
+        ))}
 
-        {/* balance room: filed records */}
-        <FilingCabinet x={230} y={45} />
-        <FilingCabinet x={290} y={45} highlight />
-        <Clock x={370} y={26} />
-        <Plant x={355} y={330} />
+        {/* room labels */}
+        {(["main", ...STATION_ORDER] as RoomKey[]).map((room) => {
+          const o = ROOM_ORIGIN[room];
+          const label = iso(o.gx + ROOM_COLS / 2, o.gy - 0.15, WALL_H + 16);
+          const text = room === "main" ? "MAIN OFFICE" : STATION_META[room as StationKey].label.toUpperCase();
+          return (
+            <text key={room} className="room-label" x={label.x} y={label.y} textAnchor="middle">
+              {text}
+            </text>
+          );
+        })}
 
-        {/* payments room: transactions */}
-        <Poster x={420} y={40} />
-        <Printer x={430} y={235} />
-        <WaterCooler x={565} y={330} />
+        {/* main office: reception counter + receptionist */}
+        <Counter gx={ROOM_ORIGIN.main.gx + 0.7} gy={ROOM_ORIGIN.main.gy + 0.15} wx={2.6} />
+        <g className="pixel-char sitting" style={{ transform: `translate(${receptionistPos.x}px, ${receptionistPos.y}px)` }}>
+          <g className="rig">
+            <PersonRig
+              shirt={RECEPTIONIST_LOOK.shirt}
+              skin={RECEPTIONIST_LOOK.skin}
+              hair={RECEPTIONIST_LOOK.hair}
+              hairStyle={RECEPTIONIST_LOOK.hairStyle}
+              pants={RECEPTIONIST_LOOK.pants}
+            />
+          </g>
+        </g>
 
-        {/* reports room: analytics */}
-        <Poster x={620} y={40} />
-        <Shelf x={615} y={210} width={130} />
-        <Plant x={760} y={65} />
-        <Plant x={760} y={330} />
+        {/* ledger cabin: shelf */}
+        <Shelf gx={ROOM_ORIGIN.ledger.gx + 0.25} gy={ROOM_ORIGIN.ledger.gy + 0.15} wx={1.6} />
 
-        {/* desks + chairs (drawn before workers so workers sit "in front") */}
+        {/* balance cabin: filed records */}
+        <FilingCabinet gx={ROOM_ORIGIN.balance.gx + 0.25} gy={ROOM_ORIGIN.balance.gy + 0.15} />
+        <FilingCabinet gx={ROOM_ORIGIN.balance.gx + 1.2} gy={ROOM_ORIGIN.balance.gy + 0.15} highlight />
+
+        {/* reports cabin: analytics */}
+        <Shelf gx={ROOM_ORIGIN.reports.gx + 0.25} gy={ROOM_ORIGIN.reports.gy + 0.15} wx={1.6} />
+
+        {/* desks + laptops + chairs (drawn before workers so workers sit "in front") */}
         {STATION_ORDER.map((key) => (
           <g key={key}>
-            <Desk x={WORKER_DESK[key].x} y={WORKER_DESK[key].y} screenColor={STATION_META[key].hex} />
-            <Chair x={WORKER_DESK[key].x} y={WORKER_DESK[key].y} />
+            <Desk gx={DESK_GRID[key].gx} gy={DESK_GRID[key].gy} accent={STATION_META[key].hex} />
+            <Chair gx={CHAIR_GRID[key].gx} gy={CHAIR_GRID[key].gy} />
           </g>
         ))}
 
-        {/* seated workers, one per station, always at their desk */}
+        {/* seated workers, one per station, typing away at their desk */}
         {STATION_ORDER.map((key) => {
           const look = WORKER_LOOKS[key];
-          const pos = WORKER_DESK[key];
+          const pos = iso(WORKER_GRID[key].gx, WORKER_GRID[key].gy);
           return (
             <g
               key={key}
@@ -1333,6 +1866,25 @@ function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }
             </g>
           );
         })}
+
+        {/* every room's own doorway onto its row's street, plus the
+            building's main entry gate at Main Office */}
+        {STATION_ORDER.map((key) => (
+          <DoorFrame key={key} centerGx={ROOM_ORIGIN[key].gx + ROOM_COLS / 2} gy={ROOM_DOOR_GY[key] - 0.08} />
+        ))}
+        <DoorFrame
+          centerGx={ROOM_ORIGIN.main.gx + ROOM_COLS / 2}
+          gy={ROOM_DOOR_GY.main - 0.08}
+          postH={GATE_POST_H}
+          gapW={1.4}
+          color="#c9a24a"
+        />
+
+        {/* street-level decor */}
+        <Plant gx={ROOM_ORIGIN.main.gx + 0.5} gy={BACK_ROOM_DOOR_GY + 1.3} />
+        <Plant gx={ROOM_ORIGIN.balance.gx + 3.4} gy={BACK_ROOM_DOOR_GY + 1.3} />
+        <Printer gx={ROOM_ORIGIN.payments.gx + 0.3} gy={ROOM_ORIGIN.payments.gy + 1.7} />
+        <WaterCooler gx={ROOM_ORIGIN.reports.gx + 3.3} gy={FRONT_ROOM_DOOR_GY + 1.3} />
 
         {/* the roaming assistant */}
         <g>
@@ -1399,6 +1951,7 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [phase, setPhase] = useState<Phase>("idle");
   const [activeTool, setActiveTool] = useState<string | null>(null);
+  const { cardDynamics, handleCardUpdate } = useCardDynamics();
   const nextId = useRef(0);
 
   function addLog(label: string) {
@@ -2099,6 +2652,8 @@ export default function Home() {
             speak(event.text);
           } else if (event.type === "error") {
             setError(event.message);
+          } else if (event.type === "card_update") {
+            handleCardUpdate(event);
           }
         }
       }
@@ -2144,6 +2699,7 @@ export default function Home() {
             listening={listening || autoCapturing}
             speaking={speaking}
             micLevelRef={micLevelRef}
+            cardDynamics={cardDynamics}
           />
           <PixelOfficeScene phase={phase} tool={activeTool} />
         </div>
