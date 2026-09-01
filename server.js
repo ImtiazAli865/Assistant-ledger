@@ -46,6 +46,33 @@ async function loadPayments() {
   return snap.docs.map((d) => d.data());
 }
 
+// --- Simple in-memory cache (list_workers, profit_report, total_payment ke liye) ---
+// TTL 75 second (60-90s ke beech). Koi bhi write operation (add_payment) is cache ko
+// turant invalidate kar deta hai taake stale data kabhi na dikhe.
+const CACHE_TTL_MS = 75 * 1000;
+const cacheStore = new Map(); // key -> { data, expiresAt }
+
+function getCached(key) {
+  const hit = cacheStore.get(key);
+  if (!hit || hit.expiresAt < Date.now()) {
+    if (hit) cacheStore.delete(key); // expired entry, saaf kar do
+    console.error(`[CACHE MISS] ${key} - Firestore se fetch ho raha hai`);
+    return undefined;
+  }
+  console.error(`[CACHE HIT] ${key} - Firestore read bach gaya`);
+  return hit.data;
+}
+
+function setCached(key, data) {
+  cacheStore.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+function invalidateCache() {
+  const size = cacheStore.size;
+  cacheStore.clear();
+  console.error(`[CACHE INVALIDATE] ${size} entries clear kar diye (write operation ke baad)`);
+}
+
 // 1. Server banao - naam aur version do
 const server = new McpServer({
   name: "ledger-mcp",
@@ -58,7 +85,12 @@ server.tool(
   "MA Textile ke sab workers aur unki entries ki list do",
   {},
   async () => {
-    const entries = await loadEntries();
+    const cacheKey = "list_workers";
+    let entries = getCached(cacheKey);
+    if (entries === undefined) {
+      entries = await loadEntries();
+      setCached(cacheKey, entries);
+    }
     return {
       content: [{ type: "text", text: JSON.stringify(entries, null, 2) }],
     };
@@ -71,17 +103,22 @@ server.tool(
   "Ek worker ka total payment nikalo (pieces x rate ka sum)",
   { name: z.string().describe("Worker ka naam, jaise Sohail") },
   async ({ name }) => {
-    const allEntries = await loadEntries();
-    const entries = allEntries.filter(
-      (e) => (e.worker || "").toLowerCase() === name.toLowerCase()
-    );
-    if (entries.length === 0) {
-      return { content: [{ type: "text", text: `${name} ki koi entry nahi mili.` }] };
+    const cacheKey = `total_payment:${name.toLowerCase()}`;
+    let result = getCached(cacheKey);
+    if (result === undefined) {
+      const allEntries = await loadEntries();
+      const entries = allEntries.filter(
+        (e) => (e.worker || "").toLowerCase() === name.toLowerCase()
+      );
+      if (entries.length === 0) {
+        result = { text: `${name} ki koi entry nahi mili.` };
+      } else {
+        const total = entries.reduce((sum, e) => sum + (e.total ?? e.pieces * e.rate), 0);
+        result = { text: `${name} ka total payment: Rs. ${total} (${entries.length} entries)` };
+      }
+      setCached(cacheKey, result);
     }
-    const total = entries.reduce((sum, e) => sum + (e.total ?? e.pieces * e.rate), 0);
-    return {
-      content: [{ type: "text", text: `${name} ka total payment: Rs. ${total} (${entries.length} entries)` }],
-    };
+    return { content: [{ type: "text", text: result.text }] };
   }
 );
 
@@ -91,15 +128,21 @@ server.tool(
   "Sab items ka profit report do: item ki profitRate x pieces (settings se)",
   {},
   async () => {
-    const entries = await loadEntries();
-    const rates = await loadItemRates();
-    const profitOf = (e) => (rates[e.item]?.profitRate ?? 0) * e.pieces;
-    const lines = entries.map(
-      (e) => `${e.item} (${e.worker}): ${rates[e.item]?.profitRate ?? 0} x ${e.pieces} = Rs. ${profitOf(e)}`
-    );
-    const totalProfit = entries.reduce((s, e) => s + profitOf(e), 0);
-    lines.push(`\nTOTAL PROFIT: Rs. ${totalProfit}`);
-    return { content: [{ type: "text", text: lines.join("\n") }] };
+    const cacheKey = "profit_report";
+    let text = getCached(cacheKey);
+    if (text === undefined) {
+      const entries = await loadEntries();
+      const rates = await loadItemRates();
+      const profitOf = (e) => (rates[e.item]?.profitRate ?? 0) * e.pieces;
+      const lines = entries.map(
+        (e) => `${e.item} (${e.worker}): ${rates[e.item]?.profitRate ?? 0} x ${e.pieces} = Rs. ${profitOf(e)}`
+      );
+      const totalProfit = entries.reduce((s, e) => s + profitOf(e), 0);
+      lines.push(`\nTOTAL PROFIT: Rs. ${totalProfit}`);
+      text = lines.join("\n");
+      setCached(cacheKey, text);
+    }
+    return { content: [{ type: "text", text }] };
   }
 );
 
@@ -131,6 +174,7 @@ server.tool(
       createdAt: Date.now(),
     };
     const docRef = await userRef.collection("entries").add(entry);
+    invalidateCache();
     return {
       content: [
         {
