@@ -10,10 +10,26 @@ let app: App | undefined;
 // FIREBASE_SERVICE_ACCOUNT_JSON to the full service account JSON instead.
 function loadServiceAccount() {
   if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-    return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+    try {
+      return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+    } catch (err) {
+      throw new Error(
+        "FIREBASE_SERVICE_ACCOUNT_JSON is set but is not valid JSON. " +
+          "Make sure the entire my-ledger.json contents were pasted in as a single value."
+      );
+    }
   }
+
   const fallbackPath = path.join(process.cwd(), "..", "my-ledger.json");
-  return JSON.parse(readFileSync(fallbackPath, "utf8"));
+  try {
+    return JSON.parse(readFileSync(fallbackPath, "utf8"));
+  } catch (err) {
+    throw new Error(
+      "Firebase credentials not found. Set the FIREBASE_SERVICE_ACCOUNT_JSON " +
+        "environment variable to the full contents of my-ledger.json " +
+        "(required in production; falls back to the local file only for dev)."
+    );
+  }
 }
 
 function getApp(): App {

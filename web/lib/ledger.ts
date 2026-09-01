@@ -33,10 +33,27 @@ async function getUserRef(): Promise<DocumentReference> {
   return cachedUserRef;
 }
 
+// Firestore reads are billed per document, and entries/payments get fetched
+// by several call sites per request (e.g. the chat route's total_payment case
+// reads both in parallel via totalPayment() + loadBalanceRows()) and on every
+// /api/stats + /api/workers poll. A short TTL cache — long enough to collapse
+// those redundant reads, short enough that add_payment's invalidation below
+// is the common way stale data actually gets fixed — cuts read volume without
+// giving up near-real-time data.
+const CACHE_TTL_MS = 20_000;
+
+let entriesCache: { data: Entry[]; expiresAt: number } | null = null;
+let paymentsCache: { data: Payment[]; expiresAt: number } | null = null;
+
 async function loadEntries(): Promise<Entry[]> {
+  if (entriesCache && entriesCache.expiresAt > Date.now()) {
+    return entriesCache.data;
+  }
   const userRef = await getUserRef();
   const snap = await userRef.collection("entries").get();
-  return snap.docs.map((d) => d.data() as Entry);
+  const data = snap.docs.map((d) => d.data() as Entry);
+  entriesCache = { data, expiresAt: Date.now() + CACHE_TTL_MS };
+  return data;
 }
 
 async function loadItemRates(): Promise<ItemRates> {
@@ -46,9 +63,14 @@ async function loadItemRates(): Promise<ItemRates> {
 }
 
 async function loadPayments(): Promise<Payment[]> {
+  if (paymentsCache && paymentsCache.expiresAt > Date.now()) {
+    return paymentsCache.data;
+  }
   const userRef = await getUserRef();
   const snap = await userRef.collection("payments").get();
-  return snap.docs.map((d) => d.data() as Payment);
+  const data = snap.docs.map((d) => d.data() as Payment);
+  paymentsCache = { data, expiresAt: Date.now() + CACHE_TTL_MS };
+  return data;
 }
 
 export async function listWorkers(): Promise<Entry[]> {
@@ -98,6 +120,7 @@ export async function addPayment(input: {
     createdAt: Date.now(),
   };
   const docRef = await userRef.collection("entries").add(entry);
+  entriesCache = null;
   return `Nayi entry add ho gayi: ${name} - ${item}, ${pieces} pieces x Rs.${rate} = Rs.${total} (date: ${finalDate}, doc id: ${docRef.id})`;
 }
 
@@ -141,6 +164,50 @@ export type LedgerStats = {
   totalPaid: number;
   workersCount: number;
 };
+
+export type WorkerSummary = {
+  worker: string;
+  entries: number;
+  earned: number;
+  status: "paid" | "pending";
+};
+
+// Top-N workers by total earned (work value), for the live data table —
+// a separate read from getStats() below since it needs per-worker entry
+// counts, not just the aggregate totals.
+export async function getTopWorkers(limit = 8): Promise<WorkerSummary[]> {
+  const [entries, payments] = await Promise.all([loadEntries(), loadPayments()]);
+
+  const earnedByWorker = new Map<string, number>();
+  const entriesCountByWorker = new Map<string, number>();
+  for (const e of entries) {
+    const key = e.worker || "";
+    const total = e.total ?? e.pieces * e.rate;
+    earnedByWorker.set(key, (earnedByWorker.get(key) || 0) + total);
+    entriesCountByWorker.set(key, (entriesCountByWorker.get(key) || 0) + 1);
+  }
+
+  const paidByWorker = new Map<string, number>();
+  for (const p of payments) {
+    const key = p.worker || "";
+    paidByWorker.set(key, (paidByWorker.get(key) || 0) + (Number(p.amount) || 0));
+  }
+
+  const workers = [...new Set([...earnedByWorker.keys(), ...paidByWorker.keys()])];
+  return workers
+    .map((w) => {
+      const earned = earnedByWorker.get(w) || 0;
+      const paid = paidByWorker.get(w) || 0;
+      return {
+        worker: w,
+        entries: entriesCountByWorker.get(w) || 0,
+        earned,
+        status: (paid >= earned ? "paid" : "pending") as WorkerSummary["status"],
+      };
+    })
+    .sort((a, b) => b.earned - a.earned)
+    .slice(0, limit);
+}
 
 // Single-pass stats for the hub cards (Ledger/Balance/Payments/Reports),
 // computed from one entries+payments read rather than reusing the
