@@ -400,9 +400,10 @@ function IconPause() {
   );
 }
 
-// The four "stations" the office and the orb hub both organize around. Every
-// ledger tool maps to exactly one, so the whole UI (tool cards, orb hub
-// lines, and the 3D office) shares a single color + label per station.
+// The four "stations" the office, the radar chart, and the workers table all
+// organize around. Every ledger tool maps to exactly one, so the whole UI
+// (radar axes, orb hub, and the 3D office) shares a single color + label per
+// station.
 type StationKey = "ledger" | "balance" | "payments" | "reports";
 
 const STATION_ORDER: StationKey[] = ["ledger", "balance", "payments", "reports"];
@@ -412,13 +413,6 @@ const STATION_META: Record<StationKey, { label: string; color: number; hex: stri
   balance: { label: "Balance", color: 0x4fd67a, hex: "#4fd67a" },
   payments: { label: "Payments", color: 0xf2c14f, hex: "#f2c14f" },
   reports: { label: "Reports", color: 0xb98cf2, hex: "#b98cf2" },
-};
-
-const STATION_ICON: Record<StationKey, string> = {
-  ledger: "\u{1F4CB}",
-  balance: "⚖️",
-  payments: "\u{1F4B3}",
-  reports: "\u{1F4CA}",
 };
 
 const STATION_UNIT: Record<StationKey, string> = {
@@ -451,11 +445,6 @@ function stationRawValue(key: StationKey, stats: LedgerStats | null): number | n
     case "reports":
       return stats.workersCount;
   }
-}
-
-function formatStationValue(key: StationKey, n: number): string {
-  const rounded = Math.round(n).toLocaleString("en-IN");
-  return key === "balance" || key === "payments" ? `Rs. ${rounded}` : rounded;
 }
 
 const STATS_POLL_MS = 30_000;
@@ -491,145 +480,66 @@ function useLedgerStats() {
   return stats;
 }
 
-// Animates a displayed number toward `target` whenever it changes, so hub
-// card values count up/down instead of jumping.
-function useCountUp(target: number, durationMs = 800): number {
-  const [display, setDisplay] = useState(target);
-  const displayRef = useRef(target);
-  const rafRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    const from = displayRef.current;
-    if (from === target) return;
-    const start = performance.now();
-
-    function tick(now: number) {
-      const t = Math.min(1, (now - start) / durationMs);
-      const eased = 1 - Math.pow(1 - t, 3);
-      const value = from + (target - from) * eased;
-      displayRef.current = value;
-      setDisplay(value);
-      if (t < 1) rafRef.current = requestAnimationFrame(tick);
-    }
-
-    rafRef.current = requestAnimationFrame(tick);
-    return () => {
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    };
-  }, [target, durationMs]);
-
-  return display;
-}
-
-// Content a card shows in place of its default icon/name + live stat, driven
-// by the last tool call that targeted it (see the "card_update" SSE events
-// in /api/chat). Undefined fields fall back to the card's normal default
-// rendering, so e.g. a "loading" state can override just the header label
-// while the value row keeps showing the live stat underneath.
-type CardDynamicState = {
-  status: "loading" | "success" | "error";
-  headerLabel: string;
-  valueLabel?: string;
-  colorOverride?: string;
-  flash?: boolean;
-};
-
-const CARD_REVERT_MS = 10_000;
-const CARD_STAGE_MS = 1400;
-const CARD_DUE_COLOR = "#ff6b5c";
+const VIZ_HIGHLIGHT_MS = 10_000;
+const VIZ_STAGE_MS = 1400;
 
 function formatWorkerAmount(n: number): string {
   return `Rs. ${Math.round(Math.abs(n)).toLocaleString("en-IN")}`;
 }
 
-// Tracks each card's transient "what just happened" content. A card_update
-// event both sets/refreshes the state and (re)arms a 10s-inactivity timer
-// that reverts that card to its default display — matching the other three
-// cards' idle look once nothing has queried it recently.
-function useCardDynamics() {
-  const [state, setState] = useState<Partial<Record<StationKey, CardDynamicState>>>({});
-  const revertTimers = useRef<Partial<Record<StationKey, ReturnType<typeof setTimeout>>>>({});
-  const stageTimers = useRef<Partial<Record<StationKey, ReturnType<typeof setTimeout>>>>({});
+// Drives the radar chart's + workers table's reactions to the last tool
+// call (see the "card_update" SSE events in /api/chat): which worker row to
+// highlight/flash, and a token that bumps whenever "list all workers" should
+// sweep a highlight across every row in turn.
+function useVizReactions() {
+  const [highlightWorker, setHighlightWorker] = useState<string | null>(null);
+  const [flashWorker, setFlashWorker] = useState<string | null>(null);
+  const [allPulseToken, setAllPulseToken] = useState(0);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stageTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    const revertTimersAtMount = revertTimers.current;
-    const stageTimersAtMount = stageTimers.current;
     return () => {
-      Object.values(revertTimersAtMount).forEach((id) => id && clearTimeout(id));
-      Object.values(stageTimersAtMount).forEach((id) => id && clearTimeout(id));
+      if (highlightTimer.current) clearTimeout(highlightTimer.current);
+      if (flashTimer.current) clearTimeout(flashTimer.current);
+      if (stageTimer.current) clearTimeout(stageTimer.current);
     };
   }, []);
 
-  function set(card: StationKey, next: CardDynamicState | null) {
-    setState((prev) => ({ ...prev, [card]: next ?? undefined }));
-
-    const prevRevert = revertTimers.current[card];
-    if (prevRevert) clearTimeout(prevRevert);
-    if (next) {
-      revertTimers.current[card] = setTimeout(() => {
-        setState((prev) => ({ ...prev, [card]: undefined }));
-      }, CARD_REVERT_MS);
-    }
+  function highlight(worker: string) {
+    setHighlightWorker(worker);
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setHighlightWorker(null), VIZ_HIGHLIGHT_MS);
   }
 
-  function setStaged(card: StationKey, first: CardDynamicState, second: CardDynamicState) {
-    set(card, first);
-    const prevStage = stageTimers.current[card];
-    if (prevStage) clearTimeout(prevStage);
-    stageTimers.current[card] = setTimeout(() => set(card, second), CARD_STAGE_MS);
+  function flash(worker: string) {
+    setFlashWorker(worker);
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlashWorker(null), VIZ_STAGE_MS);
+    if (stageTimer.current) clearTimeout(stageTimer.current);
+    stageTimer.current = setTimeout(() => highlight(worker), VIZ_STAGE_MS);
   }
 
   function handle(event: Extract<ChatEvent, { type: "card_update" }>) {
-    if (event.state === "loading") {
-      set(event.card, { status: "loading", headerLabel: event.label });
-      return;
-    }
-    if (event.state === "error") {
-      set(event.card, { status: "error", headerLabel: event.label, colorOverride: STATION_META.payments.hex });
-      return;
-    }
+    if (event.state !== "success") return;
     switch (event.card) {
-      case "ledger": {
-        const header = event.worker ? event.worker.toUpperCase() : "ALL WORKERS";
-        set("ledger", { status: "success", headerLabel: header, valueLabel: `${event.count} ENTRIES` });
+      case "ledger":
+        if (event.worker) highlight(event.worker);
+        else setAllPulseToken((t) => t + 1);
         break;
-      }
-      case "balance": {
-        const header = event.worker ? event.worker.toUpperCase() : "ALL WORKERS";
-        const due = event.amount > 0;
-        set("balance", {
-          status: "success",
-          headerLabel: header,
-          valueLabel: due ? `${formatWorkerAmount(event.amount)} DUE` : "Rs. 0 UNPAID",
-          colorOverride: due ? CARD_DUE_COLOR : STATION_META.balance.hex,
-        });
+      case "balance":
+        if (event.worker) highlight(event.worker);
         break;
-      }
-      case "payments": {
-        setStaged(
-          "payments",
-          { status: "success", headerLabel: "PAYMENT ADDED", flash: true },
-          {
-            status: "success",
-            headerLabel: event.worker.toUpperCase(),
-            valueLabel: `${formatWorkerAmount(event.amount)} ✓`,
-          }
-        );
+      case "payments":
+        flash(event.worker);
         break;
-      }
-      case "reports": {
-        setStaged(
-          "reports",
-          { status: "success", headerLabel: "REPORT READY ✓" },
-          { status: "success", headerLabel: "FINALIZED ✓", colorOverride: STATION_META.balance.hex }
-        );
+      case "reports":
         break;
-      }
     }
   }
 
-  return { cardDynamics: state, handleCardUpdate: handle };
+  return { highlightWorker, flashWorker, allPulseToken, handleVizEvent: handle };
 }
 
 const TOOL_STATION: Record<string, StationKey> = {
@@ -639,6 +549,19 @@ const TOOL_STATION: Record<string, StationKey> = {
   total_payment: "reports",
   profit_report: "reports",
   send_whatsapp_report: "reports",
+};
+
+// Which radar axes light up while each tool runs — a tool can highlight more
+// than one axis at once (e.g. a balance lookup pulses both PAID and UNPAID),
+// unlike TOOL_STATION above which only ever sends the office worker to one
+// desk.
+const TOOL_AXES: Record<string, StationKey[]> = {
+  list_workers: ["reports", "ledger"],
+  get_balance: ["payments", "balance"],
+  add_payment: ["payments"],
+  total_payment: ["payments", "balance"],
+  profit_report: ["reports", "ledger", "payments", "balance"],
+  send_whatsapp_report: ["reports"],
 };
 
 const TOOLS: Array<{
@@ -664,23 +587,92 @@ const PANEL_STATUS: Record<Phase, { label: string; note: string }> = {
   done: { label: "Done", note: "Response ready" },
 };
 
-// Symmetric "hub" wiring: two stations feed in from the left, two from the
-// right, both curving into the orb at vertical-center — so the orb reads as
-// a hub connected to all four stations rather than a one-sided fan.
-const LEFT_STATIONS: StationKey[] = ["ledger", "balance"];
-const RIGHT_STATIONS: StationKey[] = ["payments", "reports"];
-const HUB_VIEWBOX_W = 100;
-const HUB_VIEWBOX_H = 150;
-const HUB_CONVERGE_Y = HUB_VIEWBOX_H / 2;
-const HUB_NODE_YS = [42, 108];
+// --- Radar chart geometry --------------------------------------------------
+//
+// Four axes, clockwise from the top: Workers (reports), Entries (ledger),
+// Paid (payments), Unpaid (balance) — reusing STATION_UNIT's labels, which
+// already spell out exactly those four words per station.
+const RADAR_AXES: StationKey[] = ["reports", "ledger", "payments", "balance"];
+const RADAR_SIZE = 240;
+const RADAR_CENTER = RADAR_SIZE / 2;
+const RADAR_MAX_R = 74;
+const RADAR_RING_FRACS = [0.25, 0.5, 0.75, 1];
 
-function leftCurveD(y: number) {
-  return `M 30,${y} C 62,${y} 84,${HUB_CONVERGE_Y} ${HUB_VIEWBOX_W},${HUB_CONVERGE_Y}`;
+function radarAngle(index: number): number {
+  return (Math.PI * 2 * index) / RADAR_AXES.length - Math.PI / 2;
 }
 
-function rightCurveD(y: number) {
-  return `M ${HUB_VIEWBOX_W - 30},${y} C ${HUB_VIEWBOX_W - 62},${y} ${HUB_VIEWBOX_W - 84},${HUB_CONVERGE_Y} 0,${HUB_CONVERGE_Y}`;
+// Rounded to 2dp: Math.cos/sin can differ in their last bit between the
+// server's and browser's math libs, which otherwise trips a hydration
+// mismatch on every trig-derived SVG coordinate (same reason iso()/pts()
+// round office-scene coordinates below).
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
 }
+
+function radarPoint(index: number, frac: number, radius = RADAR_MAX_R) {
+  const angle = radarAngle(index);
+  return {
+    x: round2(RADAR_CENTER + Math.cos(angle) * radius * frac),
+    y: round2(RADAR_CENTER + Math.sin(angle) * radius * frac),
+  };
+}
+
+// Linear 0..1 normalization against a fixed max per axis (so "100%" means a
+// concrete, known scale rather than an ever-shifting relative one).
+function radarNormalize(value: number, max: number): number {
+  if (value <= 0) return 0;
+  return Math.min(1, value / max);
+}
+
+const RADAR_AXIS_MAX: Record<StationKey, number> = {
+  reports: 50, // workers
+  ledger: 500, // entries
+  payments: 200_000, // paid (Rs.)
+  balance: 50_000, // unpaid (Rs.)
+};
+
+// Compact axis-value label shown under each axis name, e.g. "18" or "42.5k".
+function formatRadarValue(key: StationKey, value: number): string {
+  if ((key === "payments" || key === "balance") && value >= 1000) {
+    return `${(value / 1000).toFixed(1)}k`;
+  }
+  return `${Math.round(value).toLocaleString("en-IN")}`;
+}
+
+// Smoothly animates each of the 4 radar values toward its target, so the
+// data polygon morphs instead of snapping whenever stats update.
+function useAnimatedRadar(targets: number[], durationMs = 800): number[] {
+  const [display, setDisplay] = useState(targets);
+  const displayRef = useRef(targets);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    const from = displayRef.current;
+    if (from.every((v, i) => v === targets[i])) return;
+    const start = performance.now();
+
+    function tick(now: number) {
+      const t = Math.min(1, (now - start) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const value = from.map((v, i) => v + (targets[i] - v) * eased);
+      displayRef.current = value;
+      setDisplay(value);
+      if (t < 1) rafRef.current = requestAnimationFrame(tick);
+    }
+
+    rafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(targets), durationMs]);
+
+  return display;
+}
+
+const RADAR_TICK_COUNT = 32;
 
 // --- Earth globe ------------------------------------------------------
 //
@@ -806,7 +798,8 @@ const SATELLITE_FRAGMENT_SHADER = `
 // Fresnel-rim atmosphere shell (classic "earth glow" technique): a slightly
 // larger back-facing sphere whose brightness peaks at the silhouette edge
 // and fades toward the center, so it reads as a thin glowing halo hugging
-// the globe rather than a uniform tinted bubble.
+// the globe rather than a uniform tinted bubble. The steep pow() exponent
+// keeps the falloff tight to the very edge instead of a thick visible ring.
 const ATMOSPHERE_VERTEX_SHADER = `
   varying vec3 vNormal;
   varying vec3 vViewDir;
@@ -824,7 +817,7 @@ const ATMOSPHERE_FRAGMENT_SHADER = `
   varying vec3 vNormal;
   varying vec3 vViewDir;
   void main() {
-    float rim = pow(0.68 - dot(vNormal, vViewDir), 3.0);
+    float rim = pow(clamp(0.82 - dot(vNormal, vViewDir), 0.0, 1.0), 7.0);
     gl_FragColor = vec4(uColor, clamp(rim * uIntensity, 0.0, 1.0));
   }
 `;
@@ -844,13 +837,19 @@ function speakingPulseLevel(timeMs: number): number {
   return Math.min(1, 0.35 + 0.35 * Math.abs(Math.sin(timeMs / 130)) + 0.2 * Math.abs(Math.sin(timeMs / 310)));
 }
 
+// Slower, wider pulse than the speaking curve so bloom reads as waves
+// "radiating outward" from the globe while a tool call is in flight.
+function thinkingPulseLevel(timeMs: number): number {
+  return Math.abs(Math.sin(timeMs / 260));
+}
+
 function globeTargetsForPhase(phase: Phase, speaking: boolean) {
   const active = phase === "thinking" || phase === "tool";
   return {
     rotationSpeedMult: active ? 4.5 : speaking ? 1.6 : 1,
-    atmosphereIntensity: active ? 0.95 : speaking ? 0.8 : 0.5,
+    atmosphereIntensity: active ? 0.5 : speaking ? 0.4 : 0.22,
     satelliteBrightness: active ? 1.25 : 1,
-    bloomStrength: speaking ? 0.7 : active ? 0.62 : 0.45,
+    bloomStrength: speaking ? 0.5 : active ? 0.42 : 0.3,
   };
 }
 
@@ -899,7 +898,7 @@ function ThreeOrb({
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
     renderer.setClearColor(0x000000, 0);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.1;
+    renderer.toneMappingExposure = 1.3;
 
     // --- Earth sphere ---
     const earthGroup = new THREE.Group();
@@ -909,27 +908,29 @@ function ThreeOrb({
     earthTexture.anisotropy = 4;
     const earthMaterial = new THREE.MeshPhongMaterial({
       map: earthTexture,
-      specular: new THREE.Color(0x223344),
-      shininess: 6,
+      specular: new THREE.Color(0x2c4258),
+      shininess: 10,
     });
     const earthMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), earthMaterial);
     earthGroup.add(earthMesh);
     scene.add(earthGroup);
 
     // Lighting: a fixed "sun" so the globe's spin reads as day/night rolling
-    // under it, plus a dim cyan-tinted ambient fill so the night side never
-    // goes fully black.
-    const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
+    // under it, plus a brighter cyan-tinted ambient fill so the night side
+    // still reads clearly instead of going near-black.
+    const sunLight = new THREE.DirectionalLight(0xffffff, 3.1);
     sunLight.position.set(3, 1.6, 4.5);
     scene.add(sunLight);
-    const ambientLight = new THREE.AmbientLight(0x3a5a7a, 1.9);
+    const ambientLight = new THREE.AmbientLight(0x5f85a8, 3.1);
     scene.add(ambientLight);
 
-    // Thin Fresnel-rim atmosphere glow, slightly larger than the globe.
+    // Thin Fresnel-rim atmosphere glow hugging the globe's silhouette only —
+    // radius is kept close to 1 (vs. a wider shell) so it reads as a subtle
+    // edge glow rather than a thick ring around the whole sphere.
     const atmosphereMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uColor: { value: ATMOSPHERE_COLOR.clone() },
-        uIntensity: { value: 0.55 },
+        uIntensity: { value: 0.22 },
       },
       vertexShader: ATMOSPHERE_VERTEX_SHADER,
       fragmentShader: ATMOSPHERE_FRAGMENT_SHADER,
@@ -938,7 +939,7 @@ function ThreeOrb({
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    const atmosphereMesh = new THREE.Mesh(new THREE.SphereGeometry(1.09, 64, 64), atmosphereMaterial);
+    const atmosphereMesh = new THREE.Mesh(new THREE.SphereGeometry(1.018, 64, 64), atmosphereMaterial);
     scene.add(atmosphereMesh);
 
     // --- Orbiting satellite particles ---
@@ -978,7 +979,10 @@ function ThreeOrb({
 
     const composer = new EffectComposer(renderer);
     composer.addPass(new RenderPass(scene, camera));
-    const bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.55, 0.4, 0.38);
+    // Tight radius + high threshold: only the brightest pixels (atmosphere
+    // rim, satellite sparkle) bloom, so glow stays a thin accent instead of
+    // washing out into a thick halo around the globe.
+    const bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.4, 0.28, 0.55);
     composer.addPass(bloomPass);
     composer.addPass(new OutputPass());
 
@@ -993,10 +997,6 @@ function ThreeOrb({
       composer.setSize(w, h);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      // Drives the "AI" overlay text's font-size (see .ai-text-main/.ai-text-sub
-      // in globals.css) so it scales with the globe's actual rendered size
-      // rather than viewport width.
-      container!.style.setProperty("--orb-size", `${w}px`);
     }
     resize();
     const resizeObserver = new ResizeObserver(resize);
@@ -1004,16 +1004,11 @@ function ThreeOrb({
 
     const baseCameraZ = camera.position.z;
 
-    function applyGlowVar(intensity: number) {
-      container!.style.setProperty("--ai-glow-intensity", intensity.toFixed(3));
-    }
-
     function renderStatic() {
       const t = globeTargetsForPhase(phaseRef.current, speakingRef.current);
       atmosphereMaterial.uniforms.uIntensity.value = t.atmosphereIntensity;
       satelliteMaterial.uniforms.uBrightness.value = t.satelliteBrightness;
       bloomPass.strength = t.bloomStrength;
-      applyGlowVar(t.atmosphereIntensity);
       composer.render();
     }
 
@@ -1043,7 +1038,7 @@ function ThreeOrb({
           ? speakingPulseLevel(time)
           : 0;
         const atmosphereTarget = reactive
-          ? Math.min(1.15, t.atmosphereIntensity + micLevel * 0.45)
+          ? Math.min(0.85, t.atmosphereIntensity + micLevel * 0.35)
           : t.atmosphereIntensity;
 
         earthGroup.rotation.y += GLOBE_BASE_ANGULAR_SPEED * t.rotationSpeedMult * (dt / 1000);
@@ -1063,12 +1058,17 @@ function ThreeOrb({
         updateSatellitePositions(satelliteField, satellitePositions, time / 1000);
         satelliteGeometry.attributes.position.needsUpdate = true;
 
-        // Speaking: bloom pulses outward from the globe in waves matching
-        // the same synthetic amplitude curve driving the speech animation.
-        const speakBloom = speakingRef.current ? 1 + speakingPulseLevel(time) * 0.35 : 1;
-        bloomPass.strength = lerp(bloomPass.strength, t.bloomStrength * speakBloom, ease);
-
-        applyGlowVar(atmosphereMaterial.uniforms.uIntensity.value);
+        // Speaking: bloom pulses outward from the globe in waves matching the
+        // same synthetic amplitude curve driving the speech animation.
+        // Thinking/tool: a slower, wider bloom pulse "radiates" from the
+        // surface so a tool call reads as bursts of light, not a static glow.
+        const toolActivePhase = phaseRef.current === "thinking" || phaseRef.current === "tool";
+        const bloomPulse = speakingRef.current
+          ? 1 + speakingPulseLevel(time) * 0.35
+          : toolActivePhase
+          ? 1 + thinkingPulseLevel(time) * 0.55
+          : 1;
+        bloomPass.strength = lerp(bloomPass.strength, t.bloomStrength * bloomPulse, ease);
 
         // Subtle camera parallax drift for a cinematic, "living" feel.
         camera.position.x = Math.sin(time / 5200) * 0.08;
@@ -1103,148 +1103,362 @@ function ThreeOrb({
     // should re-run this mount-once WebGL setup.
   }, [micLevelRef]);
 
-  const active = phase === "thinking" || phase === "tool";
-  const aiStateClass = active
-    ? "state-thinking"
-    : speaking
-    ? "state-speaking"
-    : listening
-    ? "state-listening"
-    : "state-idle";
-
   return (
     <div ref={mountRef} className="orb-canvas-wrap">
       <canvas ref={canvasRef} />
-      <div className={`ai-text-overlay ${aiStateClass}`} aria-hidden="true">
-        <div className="ai-text-main">AI</div>
-        <div className="ai-text-sub">LedgerFlow Assistant</div>
+      <div className="orb-live-badge" aria-hidden="true">
+        <span className="orb-live-dot" />
+        LIVE
       </div>
     </div>
   );
 }
 
 
-// Glassmorphism card rendered inside a hub-line <foreignObject>, so it lives
-// in the exact same coordinate space as the curve it's anchored to.
-function StationCard({
-  stationKey,
-  meta,
-  rawValue,
-  isActive,
-  systemIdle,
-  floatDelay,
-  dynamic,
+function radarCenterLabel(phase: Phase, tool: string | null): string {
+  if (phase === "tool" && tool) {
+    const meta = TOOLS.find((t) => t.key === tool);
+    return meta ? meta.title.toUpperCase() : "WORKING";
+  }
+  if (phase === "thinking") return "THINKING";
+  if (phase === "done") return "DONE";
+  return "IDLE";
+}
+
+const AXIS_TICK_LEN = 4;
+const WORKER_DOT_COUNT = 3;
+
+// Left-side visualization: a compass-style radar/gauge over the same 4
+// stats the old hub cards showed, now read straight off STATION_UNIT/
+// STATION_META so every station keeps one color across radar, office, and
+// orb hub.
+function RadarPanel({
+  stats,
+  activeAxes,
+  phase,
+  tool,
+  paidFlash,
 }: {
-  stationKey: StationKey;
-  meta: { label: string; hex: string };
-  rawValue: number | null;
-  isActive: boolean;
-  systemIdle: boolean;
-  floatDelay: number;
-  dynamic?: CardDynamicState;
+  stats: LedgerStats | null;
+  activeAxes: StationKey[];
+  phase: Phase;
+  tool: string | null;
+  paidFlash: boolean;
 }) {
-  const displayValue = useCountUp(rawValue ?? 0);
-  const formatted = rawValue === null ? "—" : formatStationValue(stationKey, displayValue);
-  const isZeroBalance = stationKey === "balance" && rawValue === 0;
-  const headerLabel = dynamic?.headerLabel ?? meta.label.toUpperCase();
-  const valueLabel = dynamic?.valueLabel ?? `${formatted} ${STATION_UNIT[stationKey]}`;
-  const cardColor = dynamic?.colorOverride ?? meta.hex;
+  const targets = RADAR_AXES.map((key) => radarNormalize(stationRawValue(key, stats) ?? 0, RADAR_AXIS_MAX[key]));
+  const animated = useAnimatedRadar(targets);
+  const anyAxisActive = activeAxes.length > 0;
+  const reportsIndex = RADAR_AXES.indexOf("reports");
+  const showWorkerDots = tool === "list_workers" && activeAxes.includes("reports");
+
+  const ringPoints = (frac: number) =>
+    RADAR_AXES.map((_, i) => {
+      const p = radarPoint(i, frac);
+      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+    }).join(" ");
+
+  const dataPoints = animated
+    .map((v, i) => {
+      const p = radarPoint(i, v);
+      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+    })
+    .join(" ");
 
   return (
-    <div
-      className={`station-card${isActive ? " active" : ""}${!isActive && systemIdle ? " idle" : ""}${
-        dynamic?.flash ? " flash" : ""
-      }`}
-      style={{ "--card-color": cardColor, animationDelay: `${floatDelay}s` } as React.CSSProperties}
-    >
-      <span className="station-card-corner tl" aria-hidden="true" />
-      <span className="station-card-corner tr" aria-hidden="true" />
-      <span className="station-card-corner bl" aria-hidden="true" />
-      <span className="station-card-corner br" aria-hidden="true" />
-      <div className="station-card-top">
-        <span className="station-card-icon" aria-hidden="true">
-          {STATION_ICON[stationKey]}
-        </span>
-        <span key={headerLabel} className="station-card-name fade-text">
-          {headerLabel}
-        </span>
-      </div>
-      <div className="station-card-visual">
-        <StationVisual stationKey={stationKey} isZeroBalance={isZeroBalance} />
-      </div>
-      <div className="station-card-bottom">
-        <span key={valueLabel} className="station-card-value fade-text">
-          {valueLabel}
-        </span>
-        {(isActive || dynamic?.status === "loading") && <span className="station-card-spinner" aria-hidden="true" />}
-      </div>
+    <div className="viz-panel radar-panel">
+      <span className="viz-panel-corner tl" aria-hidden="true" />
+      <span className="viz-panel-corner tr" aria-hidden="true" />
+      <span className="viz-panel-corner bl" aria-hidden="true" />
+      <span className="viz-panel-corner br" aria-hidden="true" />
+      <span className="viz-panel-title">RADAR</span>
+      <svg className="radar-svg" viewBox={`0 0 ${RADAR_SIZE} ${RADAR_SIZE}`} preserveAspectRatio="xMidYMid meet">
+        <g className="radar-ticks">
+          {Array.from({ length: RADAR_TICK_COUNT }).map((_, i) => {
+            const a = (Math.PI * 2 * i) / RADAR_TICK_COUNT;
+            const r1 = RADAR_MAX_R + 14;
+            const r2 = RADAR_MAX_R + (i % 4 === 0 ? 21 : 18);
+            return (
+              <line
+                key={i}
+                className="radar-tick"
+                x1={round2(RADAR_CENTER + Math.cos(a) * r1)}
+                y1={round2(RADAR_CENTER + Math.sin(a) * r1)}
+                x2={round2(RADAR_CENTER + Math.cos(a) * r2)}
+                y2={round2(RADAR_CENTER + Math.sin(a) * r2)}
+              />
+            );
+          })}
+        </g>
+
+        {RADAR_RING_FRACS.map((frac) => (
+          <polygon key={frac} className="radar-ring" points={ringPoints(frac)} />
+        ))}
+
+        {/* Small 25/50/75/100% tick marks along each axis line. */}
+        <g className="radar-axis-ticks">
+          {RADAR_AXES.map((key, i) => {
+            const angle = radarAngle(i);
+            const perp = angle + Math.PI / 2;
+            const dx = Math.cos(perp) * AXIS_TICK_LEN;
+            const dy = Math.sin(perp) * AXIS_TICK_LEN;
+            return RADAR_RING_FRACS.map((frac) => {
+              const p = radarPoint(i, frac);
+              return (
+                <line
+                  key={`${key}-${frac}`}
+                  className="radar-axis-tick"
+                  x1={round2(p.x - dx)}
+                  y1={round2(p.y - dy)}
+                  x2={round2(p.x + dx)}
+                  y2={round2(p.y + dy)}
+                />
+              );
+            });
+          })}
+        </g>
+
+        {RADAR_AXES.map((key, i) => {
+          const tip = radarPoint(i, 1);
+          return (
+            <line
+              key={key}
+              className={`radar-axis${activeAxes.includes(key) ? " active" : ""}${
+                key === "payments" && paidFlash ? " flash-paid" : ""
+              }`}
+              x1={RADAR_CENTER}
+              y1={RADAR_CENTER}
+              x2={tip.x}
+              y2={tip.y}
+              stroke={STATION_META[key].hex}
+            />
+          );
+        })}
+
+        <polygon className={`radar-polygon${anyAxisActive ? " active" : ""}`} points={dataPoints} />
+
+        {RADAR_AXES.map((key, i) => {
+          const p = radarPoint(i, animated[i]);
+          return (
+            <circle
+              key={key}
+              className={`radar-vertex${activeAxes.includes(key) ? " active" : ""}${
+                key === "payments" && paidFlash ? " flash-paid" : ""
+              }`}
+              cx={p.x}
+              cy={p.y}
+              r={3.4}
+              fill={STATION_META[key].hex}
+            />
+          );
+        })}
+
+        {showWorkerDots &&
+          Array.from({ length: WORKER_DOT_COUNT }).map((_, i) => {
+            const tip = radarPoint(reportsIndex, animated[reportsIndex]);
+            const angle = radarAngle(reportsIndex);
+            const perp = angle + Math.PI / 2;
+            const offset = (i - (WORKER_DOT_COUNT - 1) / 2) * 6;
+            const x = round2(tip.x + Math.cos(perp) * offset);
+            const y = round2(tip.y + Math.sin(perp) * offset);
+            return (
+              <circle
+                key={i}
+                className="radar-worker-dot"
+                cx={x}
+                cy={y}
+                r={1.8}
+                fill={STATION_META.reports.hex}
+                style={{ animationDelay: `${i * 0.15}s` }}
+              />
+            );
+          })}
+
+        {RADAR_AXES.map((key, i) => {
+          const label = radarPoint(i, 1, RADAR_MAX_R + 30);
+          const rawValue = stationRawValue(key, stats) ?? 0;
+          return (
+            <text
+              key={key}
+              className={`radar-axis-label${activeAxes.includes(key) ? " active" : ""}`}
+              x={label.x}
+              y={label.y}
+              fill={STATION_META[key].hex}
+              textAnchor="middle"
+              dominantBaseline="middle"
+            >
+              <tspan x={label.x} dy="0">
+                {STATION_UNIT[key]}
+              </tspan>
+              <tspan x={label.x} dy="1.2em" className="radar-axis-value">
+                {formatRadarValue(key, rawValue)}
+              </tspan>
+            </text>
+          );
+        })}
+
+        <foreignObject
+          x={RADAR_CENTER - 44}
+          y={RADAR_CENTER - 16}
+          width={88}
+          height={32}
+          style={{ overflow: "visible" }}
+        >
+          <div className={`radar-center-status${phase !== "idle" ? " active" : ""}`}>
+            {radarCenterLabel(phase, tool)}
+          </div>
+        </foreignObject>
+      </svg>
     </div>
   );
 }
 
-// Mini per-station illustration filling the card's top half. Pure CSS
-// keyframe animation (plus a small static-path SVG for the reports line) —
-// no JS-driven animation, so it costs nothing beyond a repaint.
-const REPORTS_CHART_D = "M0,40 L12,30 L24,36 L36,18 L48,26 L60,12 L72,20 L84,8 L100,16";
+type WorkerRow = {
+  worker: string;
+  entries: number;
+  earned: number;
+  status: "paid" | "pending";
+};
 
-function StationVisual({
-  stationKey,
-  isZeroBalance,
-}: {
-  stationKey: StationKey;
-  isZeroBalance: boolean;
-}) {
-  switch (stationKey) {
-    case "ledger":
-      return (
-        <div className="ledger-book" aria-hidden="true">
-          <div className="ledger-page ledger-page-left">
-            <span />
-            <span />
-            <span />
-          </div>
-          <div className="ledger-page ledger-page-right">
-            <span />
-            <span />
-            <span />
-          </div>
-          <div className="ledger-flip ledger-flip-a" />
-          <div className="ledger-flip ledger-flip-b" />
-        </div>
-      );
-    case "balance":
-      return (
-        <div className={`balance-coins${isZeroBalance ? " zero" : ""}`} aria-hidden="true">
-          <span className="coin c1" />
-          <span className="coin c2" />
-          <span className="coin c3" />
-          <span className="coin c4" />
-          <span className="coin c5" />
-        </div>
-      );
-    case "payments":
-      return (
-        <div className="payment-bars" aria-hidden="true">
-          <span className="bar b1" />
-          <span className="bar b2" />
-          <span className="bar b3" />
-          <span className="bar b4" />
-          <span className="bar b5" />
-        </div>
-      );
-    case "reports":
-      return (
-        <svg className="reports-chart" viewBox="0 0 100 50" preserveAspectRatio="none" aria-hidden="true">
-          <path className="reports-area" d={`${REPORTS_CHART_D} L100,50 L0,50 Z`} />
-          <path className="reports-line" d={REPORTS_CHART_D} />
-          <circle className="reports-dot" r={2.2} />
-        </svg>
-      );
-  }
+const WORKERS_POLL_MS = 30_000;
+const SEQ_HIGHLIGHT_STEP_MS = 150;
+
+// Live top-8-workers table, backed by /api/workers (server-computed via
+// firebase-admin — same pattern as useLedgerStats above).
+function useTopWorkers() {
+  const [workers, setWorkers] = useState<WorkerRow[] | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function load() {
+      try {
+        const res = await fetch("/api/workers", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as { workers: WorkerRow[] };
+        if (!cancelled) setWorkers(data.workers);
+      } catch {
+        // Network hiccup — keep showing the last known rows.
+      }
+    }
+
+    load();
+    const id = setInterval(load, WORKERS_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
+
+  return workers;
 }
 
-const STATION_CARD_W = 112;
-const STATION_CARD_H = 54;
+// Right-side visualization: a live worker table. `allPulseToken` bumps on
+// every "list all workers"-shaped query (see useVizReactions), which sweeps
+// a highlight down the rows one at a time rather than lighting them all at
+// once — the on-screen echo of the assistant reading through the list.
+function WorkersTablePanel({
+  workers,
+  highlightWorker,
+  flashWorker,
+  allPulseToken,
+}: {
+  workers: WorkerRow[] | null;
+  highlightWorker: string | null;
+  flashWorker: string | null;
+  allPulseToken: number;
+}) {
+  const [seqIndex, setSeqIndex] = useState<number | null>(null);
+  const isFirstPulse = useRef(true);
+
+  useEffect(() => {
+    if (isFirstPulse.current) {
+      isFirstPulse.current = false;
+      return;
+    }
+    if (!workers || workers.length === 0) return;
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    workers.forEach((_, i) => {
+      timers.push(
+        setTimeout(() => {
+          if (!cancelled) setSeqIndex(i);
+        }, i * SEQ_HIGHLIGHT_STEP_MS)
+      );
+    });
+    timers.push(
+      setTimeout(() => {
+        if (!cancelled) setSeqIndex(null);
+      }, workers.length * SEQ_HIGHLIGHT_STEP_MS + 400)
+    );
+    return () => {
+      cancelled = true;
+      timers.forEach(clearTimeout);
+    };
+    // Re-runs only when a new "list all" pulse arrives, not when `workers`
+    // itself changes (a 30s poll refresh shouldn't replay the sweep).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allPulseToken]);
+
+  return (
+    <div className="viz-panel table-panel">
+      <span className="viz-panel-corner tl" aria-hidden="true" />
+      <span className="viz-panel-corner tr" aria-hidden="true" />
+      <span className="viz-panel-corner bl" aria-hidden="true" />
+      <span className="viz-panel-corner br" aria-hidden="true" />
+      <div className="table-panel-header">
+        <span className="viz-panel-title">TOP WORKERS</span>
+        <span className="table-live-badge">
+          <span className="table-live-dot" aria-hidden="true" />
+          LIVE
+        </span>
+      </div>
+      <div className="table-scroll">
+        <table className="workers-table">
+          <thead>
+            <tr>
+              <th>WORKER</th>
+              <th>ENTRIES</th>
+              <th>EARNED</th>
+              <th>STATUS</th>
+            </tr>
+          </thead>
+          <tbody>
+            {workers === null ? (
+              <tr className="table-empty-row">
+                <td colSpan={4}>Loading live data…</td>
+              </tr>
+            ) : workers.length === 0 ? (
+              <tr className="table-empty-row">
+                <td colSpan={4}>No workers yet</td>
+              </tr>
+            ) : (
+              workers.map((row, i) => (
+                <tr
+                  key={row.worker}
+                  className={`worker-row row-fade-in${
+                    row.worker === flashWorker ? " row-flash" : row.worker === highlightWorker ? " row-highlight" : ""
+                  }${seqIndex === i ? " row-seq" : ""}`}
+                  style={{ "--row-i": i } as React.CSSProperties}
+                >
+                  <td className="worker-cell">{row.worker}</td>
+                  <td>{row.entries}</td>
+                  <td className="earned-cell">{formatWorkerAmount(row.earned)}</td>
+                  <td>
+                    {row.status === "paid" ? (
+                      <span className="status-badge paid">PAID ✓</span>
+                    ) : (
+                      <span className="status-badge pending">PENDING ●</span>
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 function SystemOrb({
   phase,
@@ -1252,110 +1466,49 @@ function SystemOrb({
   listening,
   speaking,
   micLevelRef,
-  cardDynamics,
+  highlightWorker,
+  flashWorker,
+  allPulseToken,
 }: {
   phase: Phase;
   tool: string | null;
   listening: boolean;
   speaking: boolean;
   micLevelRef: React.RefObject<number>;
-  cardDynamics: Partial<Record<StationKey, CardDynamicState>>;
+  highlightWorker: string | null;
+  flashWorker: string | null;
+  allPulseToken: number;
 }) {
-  const active = phase === "thinking" || phase === "tool" || listening || speaking;
   const toolActive = phase === "tool";
-  const activeStation = toolActive && tool ? TOOL_STATION[tool] ?? null : null;
-  const statusLabel = speaking ? "SPEAKING" : listening ? "LISTENING" : active ? "THINKING" : "SYSTEM ACTIVE";
+  const activeAxes: StationKey[] = toolActive && tool ? TOOL_AXES[tool] ?? [] : [];
   const stats = useLedgerStats();
-  const systemIdle = !active;
+  const workers = useTopWorkers();
 
   return (
     <div className="system-orb">
-      <div className="status-label-row">
-        <span className={`status-label-html${active ? " active" : ""}`}>
-          <span className="status-label-dot" />
-          {statusLabel}
-        </span>
-      </div>
       <div className="orb-hub-row">
-        <svg
-          className="orb-lines orb-lines-left"
-          viewBox={`0 0 ${HUB_VIEWBOX_W} ${HUB_VIEWBOX_H}`}
-          preserveAspectRatio="xMidYMid meet"
-        >
-          {LEFT_STATIONS.map((key, i) => {
-            const meta = STATION_META[key];
-            const y = HUB_NODE_YS[i];
-            const isActive = activeStation === key;
-            const d = leftCurveD(y);
-            return (
-              <g key={key}>
-                <path className={`node-curve${isActive ? " active" : ""}`} d={d} stroke={meta.hex} />
-                {isActive && (
-                  <circle className="tool-pulse visible" r={3} fill={meta.hex} style={{ offsetPath: `path('${d}')` }} />
-                )}
-                <foreignObject
-                  x={30 - STATION_CARD_W / 2}
-                  y={y - STATION_CARD_H / 2}
-                  width={STATION_CARD_W}
-                  height={STATION_CARD_H}
-                  style={{ overflow: "visible" }}
-                >
-                  <StationCard
-                    stationKey={key}
-                    meta={meta}
-                    rawValue={stationRawValue(key, stats)}
-                    isActive={isActive}
-                    systemIdle={systemIdle}
-                    floatDelay={i * 0.6}
-                    dynamic={cardDynamics[key]}
-                  />
-                </foreignObject>
-              </g>
-            );
-          })}
-        </svg>
+        <div className="radar-panel-col">
+          <RadarPanel
+            stats={stats}
+            activeAxes={activeAxes}
+            phase={phase}
+            tool={tool}
+            paidFlash={flashWorker !== null}
+          />
+        </div>
 
         <div className="orb-canvas-col">
           <ThreeOrb phase={phase} listening={listening} speaking={speaking} micLevelRef={micLevelRef} />
         </div>
 
-        <svg
-          className="orb-lines orb-lines-right"
-          viewBox={`0 0 ${HUB_VIEWBOX_W} ${HUB_VIEWBOX_H}`}
-          preserveAspectRatio="xMidYMid meet"
-        >
-          {RIGHT_STATIONS.map((key, i) => {
-            const meta = STATION_META[key];
-            const y = HUB_NODE_YS[i];
-            const isActive = activeStation === key;
-            const d = rightCurveD(y);
-            return (
-              <g key={key}>
-                <path className={`node-curve${isActive ? " active" : ""}`} d={d} stroke={meta.hex} />
-                {isActive && (
-                  <circle className="tool-pulse visible" r={3} fill={meta.hex} style={{ offsetPath: `path('${d}')` }} />
-                )}
-                <foreignObject
-                  x={HUB_VIEWBOX_W - 30 - STATION_CARD_W / 2}
-                  y={y - STATION_CARD_H / 2}
-                  width={STATION_CARD_W}
-                  height={STATION_CARD_H}
-                  style={{ overflow: "visible" }}
-                >
-                  <StationCard
-                    stationKey={key}
-                    meta={meta}
-                    rawValue={stationRawValue(key, stats)}
-                    isActive={isActive}
-                    systemIdle={systemIdle}
-                    floatDelay={1.2 + i * 0.6}
-                    dynamic={cardDynamics[key]}
-                  />
-                </foreignObject>
-              </g>
-            );
-          })}
-        </svg>
+        <div className="table-panel-col">
+          <WorkersTablePanel
+            workers={workers}
+            highlightWorker={highlightWorker}
+            flashWorker={flashWorker}
+            allPulseToken={allPulseToken}
+          />
+        </div>
       </div>
     </div>
   );
@@ -1951,7 +2104,7 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [phase, setPhase] = useState<Phase>("idle");
   const [activeTool, setActiveTool] = useState<string | null>(null);
-  const { cardDynamics, handleCardUpdate } = useCardDynamics();
+  const { highlightWorker, flashWorker, allPulseToken, handleVizEvent } = useVizReactions();
   const nextId = useRef(0);
 
   function addLog(label: string) {
@@ -2653,7 +2806,7 @@ export default function Home() {
           } else if (event.type === "error") {
             setError(event.message);
           } else if (event.type === "card_update") {
-            handleCardUpdate(event);
+            handleVizEvent(event);
           }
         }
       }
@@ -2699,16 +2852,54 @@ export default function Home() {
             listening={listening || autoCapturing}
             speaking={speaking}
             micLevelRef={micLevelRef}
-            cardDynamics={cardDynamics}
+            highlightWorker={highlightWorker}
+            flashWorker={flashWorker}
+            allPulseToken={allPulseToken}
           />
           <PixelOfficeScene phase={phase} tool={activeTool} />
         </div>
 
-        <div className="chat-col">
-          <video className="chat-bg-video" autoPlay loop muted playsInline aria-hidden="true">
+        <div
+          className={`chat-col${phase === "thinking" ? " brain-thinking" : ""}${
+            speaking ? " brain-speaking" : ""
+          }${listening || autoCapturing ? " brain-listening" : ""}`}
+        >
+          <video
+            className="chat-bg-video"
+            autoPlay
+            loop
+            muted
+            playsInline
+            poster="/video/right-bg-poster.jpg"
+            aria-hidden="true"
+          >
             <source src="/video/right-bg.mp4" type="video/mp4" />
           </video>
+          <div className="brain-fx" aria-hidden="true">
+            <span className="brain-pulse-ring" />
+            <span className="neural-dot nd-1" />
+            <span className="neural-dot nd-2" />
+            <span className="neural-dot nd-3" />
+            <span className="neural-dot nd-4" />
+            <span className="neural-dot nd-5" />
+            <span className="neural-dot nd-6" />
+            <span className="neural-dot neural-dot-extra nd-7" />
+            <span className="neural-dot neural-dot-extra nd-8" />
+            <span className="neural-dot neural-dot-extra nd-9" />
+            <span className="brain-flash" />
+            <div className="sound-wave">
+              <span />
+              <span />
+              <span />
+              <span />
+              <span />
+            </div>
+          </div>
           <div className="chat-bg-overlay" aria-hidden="true" />
+          <span className="viz-panel-corner tl" aria-hidden="true" />
+          <span className="viz-panel-corner tr" aria-hidden="true" />
+          <span className="viz-panel-corner bl" aria-hidden="true" />
+          <span className="viz-panel-corner br" aria-hidden="true" />
 
           {listenMode === "auto" && (
             <span
