@@ -1516,19 +1516,19 @@ h1 {
 .office-side-fade {
   position: absolute;
   top: 0;
-  width: 100px;
+  width: 40px;
   height: 100%;
   z-index: 2;
   pointer-events: none;
 }
 
 .office-side-fade-left {
-  left: 0;
+  left: 60px;
   background: linear-gradient(to right, transparent 0%, #1c2029 100%);
 }
 
 .office-side-fade-right {
-  right: 0;
+  right: 60px;
   background: linear-gradient(to left, transparent 0%, #1c2029 100%);
 }
 
