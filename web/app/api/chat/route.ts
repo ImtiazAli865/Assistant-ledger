@@ -1,61 +1,56 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenerativeAI, SchemaType, type Content, type FunctionDeclaration, type Part } from "@google/generative-ai";
 import { addPayment, listWorkers, loadBalanceRows, profitReport, totalPayment } from "@/lib/ledger";
 import { sendBalanceReportOnWhatsApp } from "@/lib/whatsapp";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const client = new Anthropic();
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY ?? "");
 
-const MODEL = "claude-opus-5";
+const MODEL = "gemini-3.6-flash";
 const MAX_TURNS = 8;
 
-const tools: Anthropic.Tool[] = [
+const tools: FunctionDeclaration[] = [
   {
     name: "list_workers",
     description: "MA Textile ke sab workers aur unki entries ki list do",
-    input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "total_payment",
     description: "Ek worker ka total payment nikalo (pieces x rate ka sum)",
-    input_schema: {
-      type: "object",
+    parameters: {
+      type: SchemaType.OBJECT,
       properties: {
-        name: { type: "string", description: "Worker ka naam, jaise Sohail" },
+        name: { type: SchemaType.STRING, description: "Worker ka naam, jaise Sohail" },
       },
       required: ["name"],
-      additionalProperties: false,
     },
   },
   {
     name: "profit_report",
     description: "Sab items ka profit report do: item ki profitRate x pieces (settings se)",
-    input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "add_payment",
     description: "Ek naya worker entry (item, pieces, rate) Firestore mein add karo",
-    input_schema: {
-      type: "object",
+    parameters: {
+      type: SchemaType.OBJECT,
       properties: {
-        name: { type: "string", description: "Worker ka naam, jaise Sohail" },
-        item: { type: "string", description: "Item ka naam, jaise '4 pack'" },
-        pieces: { type: "number", description: "Kitne pieces bane" },
-        rate: { type: "number", description: "Per piece rate" },
+        name: { type: SchemaType.STRING, description: "Worker ka naam, jaise Sohail" },
+        item: { type: SchemaType.STRING, description: "Item ka naam, jaise '4 pack'" },
+        pieces: { type: SchemaType.NUMBER, description: "Kitne pieces bane" },
+        rate: { type: SchemaType.NUMBER, description: "Per piece rate" },
         date: {
-          type: "string",
+          type: SchemaType.STRING,
           description: "Entry ki date YYYY-MM-DD format mein, na do to aaj ki date lag jayegi",
         },
       },
       required: ["name", "item", "pieces", "rate"],
-      additionalProperties: false,
     },
   },
   {
     name: "get_balance",
     description: "Sab workers ka balance nikalo (total kaam minus total paid amount)",
-    input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "send_whatsapp_report",
@@ -63,7 +58,6 @@ const tools: Anthropic.Tool[] = [
       "Sab workers ke balances ka PDF report bana kar user ke WhatsApp number par bhejo. " +
       "User jab bhi 'whatsapp report bhejo', 'send me whatsapp report', 'whatsapp par balance bhejo' " +
       "jaisa kuch kahe to yeh tool call karo.",
-    input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
 ];
 
@@ -85,6 +79,12 @@ Yeh jawab bol kar sunaya jayega (text-to-speech), is liye jawab hamesha chota, s
 andaaz mein dein — koi bullet points, tables, ya lambi number lists na banayein, sirf normal
 bol-chaal wale jumlon mein jawab dein. Rupees ko "Rs." se likhein.
 Jawab plain text mein dein — koi markdown (#, **, tables, bullet -) use na karein.`;
+
+const model = genAI.getGenerativeModel({
+  model: MODEL,
+  systemInstruction: SYSTEM_PROMPT,
+  tools: [{ functionDeclarations: tools }],
+});
 
 // The four hub cards (Ledger/Balance/Payments/Reports) in the UI. Kept as a
 // plain string union here (rather than imported) since this route can't pull
@@ -212,54 +212,49 @@ export async function POST(request: Request) {
       const send = (data: unknown) => controller.enqueue(encoder.encode(sseEncode(data)));
 
       try {
-        const messages: Anthropic.MessageParam[] = [{ role: "user", content: question }];
+        // Managed by hand (rather than model.startChat()) because that helper
+        // hardcodes role: "function" for tool-result turns, which current
+        // Gemini backends reject outright — they expect tool results back as
+        // role: "user", same as a normal turn.
+        const contents: Content[] = [{ role: "user", parts: [{ text: question }] }];
         let finalText = "";
 
         for (let turn = 0; turn < MAX_TURNS; turn++) {
           send({ type: "status", phase: "thinking" });
 
-          const response = await client.messages.create({
-            model: MODEL,
-            max_tokens: 4096,
-            system: SYSTEM_PROMPT,
-            tools,
-            messages,
-          });
+          const result = await model.generateContent({ contents });
+          const response = result.response;
+          const modelContent = response.candidates?.[0]?.content;
+          if (modelContent) contents.push(modelContent);
+          const functionCalls = response.functionCalls() ?? [];
 
-          messages.push({ role: "assistant", content: response.content });
-
-          const toolUseBlocks = response.content.filter(
-            (b): b is Anthropic.ToolUseBlock => b.type === "tool_use"
-          );
-
-          if (toolUseBlocks.length === 0) {
-            const textBlock = response.content.find(
-              (b): b is Anthropic.TextBlock => b.type === "text"
-            );
-            finalText = textBlock?.text ?? "";
+          if (functionCalls.length === 0) {
+            finalText = response.text();
             break;
           }
 
-          const toolResults: Anthropic.ToolResultBlockParam[] = [];
-          for (const toolUse of toolUseBlocks) {
-            const cardKey = TOOL_CARD[toolUse.name];
+          const responseParts: Part[] = [];
+          for (const call of functionCalls) {
+            const cardKey = TOOL_CARD[call.name];
             if (cardKey) {
-              send({ type: "card_update", card: cardKey, state: "loading", label: TOOL_LOADING_LABEL[toolUse.name] });
+              send({ type: "card_update", card: cardKey, state: "loading", label: TOOL_LOADING_LABEL[call.name] });
             }
-            send({ type: "status", phase: "tool", tool: toolUse.name });
-            let result: string;
+            send({ type: "status", phase: "tool", tool: call.name });
+            let resultText: string;
             try {
-              const outcome = await executeTool(toolUse.name, toolUse.input as Record<string, unknown>, question);
-              result = outcome.result;
+              const outcome = await executeTool(call.name, (call.args ?? {}) as Record<string, unknown>, question);
+              resultText = outcome.result;
               if (outcome.card) send({ type: "card_update", ...outcome.card });
             } catch (err) {
-              result = `Error: ${err instanceof Error ? err.message : String(err)}`;
+              resultText = `Error: ${err instanceof Error ? err.message : String(err)}`;
               if (cardKey) send({ type: "card_update", card: cardKey, state: "error", label: "RETRY..." });
             }
-            toolResults.push({ type: "tool_result", tool_use_id: toolUse.id, content: result });
+            responseParts.push({
+              functionResponse: { name: call.name, response: { result: resultText } },
+            });
           }
 
-          messages.push({ role: "user", content: toolResults });
+          contents.push({ role: "user", parts: responseParts });
         }
 
         send({ type: "answer", text: finalText || "Maaf kijiye, jawab nahi mil saka." });
