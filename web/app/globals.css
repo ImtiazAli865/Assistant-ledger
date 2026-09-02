@@ -1598,6 +1598,18 @@ h1 {
   font-family: Arial, Helvetica, sans-serif;
 }
 
+/* Station-worker speech bubble: unlike the roaming assistant's (which just
+   mounts/unmounts), this one stays mounted for the whole cabinet-visit
+   sequence and fades in/out via opacity so it can fade out at the end. */
+.speech-bubble.station-bubble {
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.speech-bubble.station-bubble.visible {
+  opacity: 1;
+}
+
 /* Character */
 
 .pixel-char {
@@ -1606,6 +1618,17 @@ h1 {
 
 .pixel-char .facing {
   transition: transform 0.15s linear;
+}
+
+/* A desk worker's own walk to their room's filing cabinet: a shorter trip
+   than the roaming assistant's cross-office walk, so it gets its own
+   transition duration instead of sharing .pixel-char's 0.9s. */
+.pixel-char.station-char {
+  transition: transform 1s ease-in-out;
+}
+
+.pixel-char.station-char.char-active {
+  filter: brightness(1.35) drop-shadow(0 0 4px rgba(255, 255, 255, 0.5));
 }
 
 .pixel-char .shadow {
@@ -1730,6 +1753,7 @@ h1 {
 
 @media (prefers-reduced-motion: reduce) {
   .pixel-char,
+  .pixel-char.station-char,
   .pixel-char .facing,
   .pixel-char.sitting .arm,
   .pixel-char.idle .torso,
@@ -1739,7 +1763,8 @@ h1 {
   .pixel-char.walking .arm-right,
   .pixel-char.walking .rig,
   .pixel-char.working .arm-left,
-  .pixel-char.working .arm-right {
+  .pixel-char.working .arm-right,
+  .speech-bubble.station-bubble {
     animation: none;
     transition: none;
   }

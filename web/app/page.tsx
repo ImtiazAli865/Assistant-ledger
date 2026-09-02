@@ -551,6 +551,25 @@ const TOOL_STATION: Record<string, StationKey> = {
   send_whatsapp_report: "reports",
 };
 
+// Which desk worker gets up and walks to their room's filing cabinet while a
+// tool runs. Deliberately separate from TOOL_STATION above (which sends the
+// roaming assistant to a room, and drives the radar/hub cards) — this is its
+// own, explicitly-specified mapping for the in-room cabinet animation, with
+// an explicit fallback rather than TOOL_STATION's "no one moves" default.
+const CHAR_STATION: Record<string, StationKey> = {
+  list_workers: "ledger",
+  get_balance: "ledger",
+  total_payment: "reports",
+  profit_report: "reports",
+  add_payment: "payments",
+};
+const DEFAULT_CHAR_STATION: StationKey = "balance";
+
+function charStationForTool(tool: string | null): StationKey | null {
+  if (!tool) return null;
+  return CHAR_STATION[tool] ?? DEFAULT_CHAR_STATION;
+}
+
 // Which radar axes light up while each tool runs — a tool can highlight more
 // than one axis at once (e.g. a balance lookup pulses both PAID and UNPAID),
 // unlike TOOL_STATION above which only ever sends the office worker to one
@@ -1844,6 +1863,17 @@ const VISIT_GRID: Record<StationKey, GridPoint> = {
 
 const ASSISTANT_HOME_GRID: GridPoint = { gx: MAIN_OFFICE_GX + ROOM_COLS * 1.5, gy: BACK_ROOM_DOOR_GY + 1 };
 
+// Where each desk worker stands while at their room's own filing cabinet
+// (ledger/reports visit the wall shelf, balance/payments visit the filing
+// cabinet — both read as "the filing drawer" for this animation), just
+// in front of that piece of furniture so the character doesn't overlap it.
+const CABINET_VISIT_GRID: Record<StationKey, GridPoint> = {
+  ledger: roomGrid("ledger", 1, 1),
+  balance: roomGrid("balance", 1.6, 1.15),
+  payments: roomGrid("payments", 0.65, 1.15),
+  reports: roomGrid("reports", 1, 1),
+};
+
 const RECEPTIONIST_LOOK = { skin: "#d9a066", hair: "#5a3a24", hairStyle: "ponytail" as HairStyle, pants: "#3a4152", shirt: "#c9a24a" };
 
 const WORKER_LOOKS: Record<StationKey, { skin: string; hair: string; hairStyle: HairStyle; pants: string }> = {
@@ -1858,6 +1888,97 @@ const ASSISTANT_LOOK = { shirt: "#4fd6c8", skin: "#e3ac7c", hair: "#20242e", hai
 function toolBubbleText(tool: string | null): string {
   if (!tool) return "Working…";
   return TOOLS.find((t) => t.key === tool)?.activeLabel ?? "Working…";
+}
+
+// Fixed-length cabinet-visit choreography for a desk worker. Durations are
+// deliberately decoupled from how long the real tool call actually takes
+// (which can be well under a second on a cached read) — the sequence always
+// plays out in full once triggered, so the animation stays visible and
+// readable instead of getting cut short by a fast Firestore round trip.
+type WorkerStage = "sit" | "stand" | "walkOut" | "atCabinet" | "walkBack" | "sitDown";
+
+const STAGE_AFTER: Record<Exclude<WorkerStage, "sit">, WorkerStage> = {
+  stand: "walkOut",
+  walkOut: "atCabinet",
+  atCabinet: "walkBack",
+  walkBack: "sitDown",
+  sitDown: "sit",
+};
+
+const STAGE_DURATION_MS: Record<Exclude<WorkerStage, "sit">, number> = {
+  stand: 300,
+  walkOut: 1000,
+  atCabinet: 800,
+  walkBack: 1000,
+  sitDown: 300,
+};
+
+// One desk worker: sits and types by default; when `active` becomes true
+// (their station's tool starts running) they stand up, walk to their room's
+// own filing cabinet, pause to "open a drawer", walk back, and sit — all on
+// a fixed timer, independent of the other three stations.
+function StationWorker({ station, active, tool }: { station: StationKey; active: boolean; tool: string | null }) {
+  const [stage, setStage] = useState<WorkerStage>("sit");
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!active || stage !== "sit") return;
+    const t = setTimeout(() => setStage("stand"), 0);
+    return () => clearTimeout(t);
+  }, [active, stage]);
+
+  useEffect(() => {
+    if (stage === "sit") return;
+    const next = STAGE_AFTER[stage];
+    timerRef.current = setTimeout(() => setStage(next), STAGE_DURATION_MS[stage]);
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, [stage]);
+
+  const look = WORKER_LOOKS[station];
+  const deskPos = iso(WORKER_GRID[station].gx, WORKER_GRID[station].gy);
+  const cabinetPos = iso(CABINET_VISIT_GRID[station].gx, CABINET_VISIT_GRID[station].gy);
+  const atCabinetSide = stage === "walkOut" || stage === "atCabinet";
+  const pos = atCabinetSide ? cabinetPos : deskPos;
+  const pose =
+    stage === "sit" || stage === "sitDown"
+      ? "sitting"
+      : stage === "stand"
+        ? "idle"
+        : stage === "atCabinet"
+          ? "working"
+          : "walking";
+  const facingLeft = stage === "walkOut" ? cabinetPos.x < deskPos.x : stage === "walkBack" ? deskPos.x < cabinetPos.x : false;
+  const bubbleVisible = stage === "atCabinet" || stage === "walkBack";
+
+  return (
+    <g>
+      <g
+        className={`pixel-char station-char ${pose}${stage !== "sit" ? " char-active" : ""}`}
+        style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}
+      >
+        <g className="facing" style={{ transform: facingLeft ? "scaleX(-1)" : "scaleX(1)" }}>
+          <g className="rig">
+            <PersonRig shirt={STATION_META[station].hex} skin={look.skin} hair={look.hair} hairStyle={look.hairStyle} pants={look.pants} />
+          </g>
+        </g>
+      </g>
+
+      {stage !== "sit" && (
+        <g
+          className={`speech-bubble station-bubble${bubbleVisible ? " visible" : ""}`}
+          transform={`translate(${pos.x}, ${pos.y - 50})`}
+        >
+          <rect x={-62} y={-24} width={124} height={22} rx={6} />
+          <polygon points="-6,-2 6,-2 0,6" />
+          <text x={0} y={-9} textAnchor="middle">
+            {toolBubbleText(tool)}
+          </text>
+        </g>
+      )}
+    </g>
+  );
 }
 
 // A checkered floor diamond per grid cell, tinted with the owning room's
@@ -1902,6 +2023,7 @@ function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }
   const targetGrid = targetStation ? VISIT_GRID[targetStation] : ASSISTANT_HOME_GRID;
   const targetPos = iso(targetGrid.gx, targetGrid.gy);
   const targetKey = targetStation ?? "home";
+  const activeCharStation = phase === "tool" ? charStationForTool(tool) : null;
 
   const [moving, setMoving] = useState(false);
   const [facingLeft, setFacingLeft] = useState(false);
@@ -1992,6 +2114,9 @@ function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }
         <FilingCabinet gx={ROOM_ORIGIN.balance.gx + 0.25} gy={ROOM_ORIGIN.balance.gy + 0.15} />
         <FilingCabinet gx={ROOM_ORIGIN.balance.gx + 1.2} gy={ROOM_ORIGIN.balance.gy + 0.15} highlight />
 
+        {/* payments cabin: filing cabinet */}
+        <FilingCabinet gx={ROOM_ORIGIN.payments.gx + 0.25} gy={ROOM_ORIGIN.payments.gy + 0.15} />
+
         {/* reports cabin: analytics */}
         <Shelf gx={ROOM_ORIGIN.reports.gx + 0.25} gy={ROOM_ORIGIN.reports.gy + 0.15} wx={1.6} />
 
@@ -2003,22 +2128,11 @@ function PixelOfficeScene({ phase, tool }: { phase: Phase; tool: string | null }
           </g>
         ))}
 
-        {/* seated workers, one per station, typing away at their desk */}
-        {STATION_ORDER.map((key) => {
-          const look = WORKER_LOOKS[key];
-          const pos = iso(WORKER_GRID[key].gx, WORKER_GRID[key].gy);
-          return (
-            <g
-              key={key}
-              className="pixel-char sitting"
-              style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}
-            >
-              <g className="rig">
-                <PersonRig shirt={STATION_META[key].hex} skin={look.skin} hair={look.hair} hairStyle={look.hairStyle} pants={look.pants} />
-              </g>
-            </g>
-          );
-        })}
+        {/* seated workers, one per station — typing at their desk, or up and
+            walking to their room's filing cabinet while their tool runs */}
+        {STATION_ORDER.map((key) => (
+          <StationWorker key={key} station={key} active={activeCharStation === key} tool={tool} />
+        ))}
 
         {/* every room's own doorway onto its row's street, plus the
             building's main entry gate at Main Office */}
@@ -2797,6 +2911,13 @@ export default function Home() {
             addLog(`Calling tool: ${event.tool}`);
             setPhase("tool");
             setActiveTool(event.tool);
+            // On a fast (often cache-hit) tool call, the server's next SSE
+            // event can land in the same read() chunk as this one, so both
+            // setPhase calls would otherwise batch into a single render and
+            // the "tool" phase — and the office-scene walk it triggers —
+            // would never actually paint. Yielding here forces that render
+            // through before we look at what comes next.
+            await new Promise((r) => setTimeout(r, 60));
           } else if (event.type === "status" && event.phase === "done") {
             addLog("Done");
             setPhase("done");
