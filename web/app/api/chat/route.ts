@@ -1,4 +1,12 @@
-import { GoogleGenerativeAI, SchemaType, type Content, type FunctionDeclaration, type Part } from "@google/generative-ai";
+import {
+  GoogleGenerativeAI,
+  GoogleGenerativeAIFetchError,
+  SchemaType,
+  type Content,
+  type FunctionDeclaration,
+  type GenerateContentResult,
+  type Part,
+} from "@google/generative-ai";
 import { addPayment, listWorkers, loadBalanceRows, profitReport, totalPayment } from "@/lib/ledger";
 import { sendBalanceReportOnWhatsApp } from "@/lib/whatsapp";
 
@@ -197,6 +205,29 @@ function sseEncode(data: unknown): string {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
 
+// Gemini returns 503 ("model overloaded") / 429 (rate limited) fairly often
+// during demand spikes and both are normally gone within a couple seconds —
+// so a short retry here saves the user from a hard failure on a transient blip.
+const RETRYABLE_STATUS = new Set([429, 503]);
+const RETRY_DELAYS_MS = [500, 1500, 3000];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function generateWithRetry(contents: Content[]): Promise<GenerateContentResult> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await model.generateContent({ contents });
+    } catch (err) {
+      const retryable = err instanceof GoogleGenerativeAIFetchError && RETRYABLE_STATUS.has(err.status ?? 0);
+      if (!retryable || attempt >= RETRY_DELAYS_MS.length) throw err;
+      console.warn(`[chat] Gemini ${(err as GoogleGenerativeAIFetchError).status} - retrying (attempt ${attempt + 1})`);
+      await sleep(RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
 export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
   const question = typeof body?.question === "string" ? body.question.trim() : "";
@@ -222,7 +253,7 @@ export async function POST(request: Request) {
         for (let turn = 0; turn < MAX_TURNS; turn++) {
           send({ type: "status", phase: "thinking" });
 
-          const result = await model.generateContent({ contents });
+          const result = await generateWithRetry(contents);
           const response = result.response;
           const modelContent = response.candidates?.[0]?.content;
           if (modelContent) contents.push(modelContent);
@@ -260,7 +291,14 @@ export async function POST(request: Request) {
         send({ type: "answer", text: finalText || "Maaf kijiye, jawab nahi mil saka." });
         send({ type: "status", phase: "done" });
       } catch (err) {
-        send({ type: "error", message: err instanceof Error ? err.message : String(err) });
+        console.error("[chat] request failed:", err);
+        const overloaded = err instanceof GoogleGenerativeAIFetchError && RETRYABLE_STATUS.has(err.status ?? 0);
+        const message = overloaded
+          ? "Maaf kijiye, AI service is waqt busy hai. Thodi dair baad dobara koshish karein."
+          : err instanceof Error
+            ? err.message
+            : String(err);
+        send({ type: "error", message });
       } finally {
         controller.close();
       }
