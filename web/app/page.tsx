@@ -262,12 +262,17 @@ function pickSpeechVoice(voices: SpeechSynthesisVoice[], replyLang: "ur" | "en")
 // Naat/audio player: trigger phrases (matched as a substring, case-insensitive,
 // so both typed and voice-captured phrasing like "please naat lagao" still
 // hits) that play a random MP4 from public/naats instead of going to the chat API.
-const NAAT_TRIGGERS = ["naat lagao", "naat chala do", "thak gaya", "kuch lagao", "play naat"];
+// Mood-based phrasing that doesn't mention "naat" at all, matched verbatim.
+const NAAT_MOOD_TRIGGERS = ["thak gaya", "kuch lagao"];
+// Any phrasing that names "naat" plus a play/start word, in either order/
+// wording ("play the naat", "please play naat", "ek naat suna do", ...).
+const NAAT_ACTION_WORDS = ["lagao", "laga do", "chala", "bajao", "baja do", "sunao", "suna do", "play", "start"];
 const NAAT_RESPONSE_TEXT = "Ji zaroor, lijiye shukriya aapki mehnat ka";
 
 function matchesNaatTrigger(text: string): boolean {
   const t = text.toLowerCase();
-  return NAAT_TRIGGERS.some((trigger) => t.includes(trigger));
+  if (NAAT_MOOD_TRIGGERS.some((trigger) => t.includes(trigger))) return true;
+  return t.includes("naat") && NAAT_ACTION_WORDS.some((word) => t.includes(word));
 }
 
 function naatTrackLabel(file: string): string {
