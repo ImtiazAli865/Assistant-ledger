@@ -5,61 +5,61 @@ import { readFileSync } from "fs";
 import { initializeApp, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 
-// Firebase Admin connect karo my-ledger.json service account se
+// Connect to Firebase Admin using the my-ledger.json service account
 const serviceAccount = JSON.parse(
   readFileSync(new URL("./my-ledger.json", import.meta.url), "utf8")
 );
 initializeApp({ credential: cert(serviceAccount) });
 const db = getFirestore();
 
-// workerLedger collection ke andar ek hi user doc hai (uid dynamic ho sakta hai),
-// isliye pehla doc dhoond kar cache kar lete hain
+// There is only one user doc inside the workerLedger collection (the uid can
+// be dynamic), so we find the first doc and cache it
 let cachedUserRef = null;
 async function getUserRef() {
   if (cachedUserRef) return cachedUserRef;
   const docs = await db.collection("workerLedger").listDocuments();
   if (docs.length === 0) {
-    throw new Error("workerLedger collection mein koi user data nahi mila.");
+    throw new Error("No user data found in the workerLedger collection.");
   }
   cachedUserRef = docs[0];
   return cachedUserRef;
 }
 
-// Sab worker entries Firestore se load karo
+// Load all worker entries from Firestore
 async function loadEntries() {
   const userRef = await getUserRef();
   const snap = await userRef.collection("entries").get();
   return snap.docs.map((d) => d.data());
 }
 
-// Item-wise rates (workerRate, profitRate) settings se load karo
+// Load item-wise rates (workerRate, profitRate) from settings
 async function loadItemRates() {
   const userRef = await getUserRef();
   const doc = await userRef.collection("settings").doc("items").get();
   return doc.exists ? doc.data().rates || {} : {};
 }
 
-// Sab worker payments Firestore se load karo
+// Load all worker payments from Firestore
 async function loadPayments() {
   const userRef = await getUserRef();
   const snap = await userRef.collection("payments").get();
   return snap.docs.map((d) => d.data());
 }
 
-// --- Simple in-memory cache (list_workers, profit_report, total_payment ke liye) ---
-// TTL 75 second (60-90s ke beech). Koi bhi write operation (add_payment) is cache ko
-// turant invalidate kar deta hai taake stale data kabhi na dikhe.
+// --- Simple in-memory cache (for list_workers, profit_report, total_payment) ---
+// TTL is 75 seconds (between 60-90s). Any write operation (add_payment)
+// invalidates this cache immediately so stale data is never shown.
 const CACHE_TTL_MS = 75 * 1000;
 const cacheStore = new Map(); // key -> { data, expiresAt }
 
 function getCached(key) {
   const hit = cacheStore.get(key);
   if (!hit || hit.expiresAt < Date.now()) {
-    if (hit) cacheStore.delete(key); // expired entry, saaf kar do
-    console.error(`[CACHE MISS] ${key} - Firestore se fetch ho raha hai`);
+    if (hit) cacheStore.delete(key); // expired entry, clear it out
+    console.error(`[CACHE MISS] ${key} - fetching from Firestore`);
     return undefined;
   }
-  console.error(`[CACHE HIT] ${key} - Firestore read bach gaya`);
+  console.error(`[CACHE HIT] ${key} - saved a Firestore read`);
   return hit.data;
 }
 
@@ -70,19 +70,19 @@ function setCached(key, data) {
 function invalidateCache() {
   const size = cacheStore.size;
   cacheStore.clear();
-  console.error(`[CACHE INVALIDATE] ${size} entries clear kar diye (write operation ke baad)`);
+  console.error(`[CACHE INVALIDATE] cleared ${size} entries (after a write operation)`);
 }
 
-// 1. Server banao - naam aur version do
+// 1. Create the server - give it a name and version
 const server = new McpServer({
   name: "ledger-mcp",
   version: "1.0.0",
 });
 
-// 2. TOOL #1: Sab workers ki list
+// 2. TOOL #1: List of all workers
 server.tool(
   "list_workers",
-  "MA Textile ke sab workers aur unki entries ki list do",
+  "Give the list of all MA Textile workers and their entries",
   {},
   async () => {
     const cacheKey = "list_workers";
@@ -97,11 +97,11 @@ server.tool(
   }
 );
 
-// 3. TOOL #2: Kisi worker ka total payment
+// 3. TOOL #2: Total payment for a worker
 server.tool(
   "total_payment",
-  "Ek worker ka total payment nikalo (pieces x rate ka sum)",
-  { name: z.string().describe("Worker ka naam, jaise Sohail") },
+  "Calculate a worker's total payment (sum of pieces x rate)",
+  { name: z.string().describe("Worker's name, e.g. Sohail") },
   async ({ name }) => {
     const cacheKey = `total_payment:${name.toLowerCase()}`;
     let result = getCached(cacheKey);
@@ -111,10 +111,10 @@ server.tool(
         (e) => (e.worker || "").toLowerCase() === name.toLowerCase()
       );
       if (entries.length === 0) {
-        result = { text: `${name} ki koi entry nahi mili.` };
+        result = { text: `No entries found for ${name}.` };
       } else {
         const total = entries.reduce((sum, e) => sum + (e.total ?? e.pieces * e.rate), 0);
-        result = { text: `${name} ka total payment: Rs. ${total} (${entries.length} entries)` };
+        result = { text: `${name}'s total payment: Rs. ${total} (${entries.length} entries)` };
       }
       setCached(cacheKey, result);
     }
@@ -125,7 +125,7 @@ server.tool(
 // 4. TOOL #3: Profit report
 server.tool(
   "profit_report",
-  "Sab items ka profit report do: item ki profitRate x pieces (settings se)",
+  "Give a profit report for all items: item's profitRate x pieces (from settings)",
   {},
   async () => {
     const cacheKey = "profit_report";
@@ -146,19 +146,19 @@ server.tool(
   }
 );
 
-// 5. TOOL #4: Nayi entry add karo
+// 5. TOOL #4: Add a new entry
 server.tool(
   "add_payment",
-  "Ek naya worker entry (item, pieces, rate) Firestore mein add karo",
+  "Add a new worker entry (item, pieces, rate) to Firestore",
   {
-    name: z.string().describe("Worker ka naam, jaise Sohail"),
-    item: z.string().describe("Item ka naam, jaise '4 pack'"),
-    pieces: z.number().describe("Kitne pieces bane"),
+    name: z.string().describe("Worker's name, e.g. Sohail"),
+    item: z.string().describe("Item name, e.g. '4 pack'"),
+    pieces: z.number().describe("Number of pieces made"),
     rate: z.number().describe("Per piece rate"),
     date: z
       .string()
       .optional()
-      .describe("Entry ki date YYYY-MM-DD format mein, na do to aaj ki date lag jayegi"),
+      .describe("Entry date in YYYY-MM-DD format; defaults to today's date if omitted"),
   },
   async ({ name, item, pieces, rate, date }) => {
     const userRef = await getUserRef();
@@ -179,17 +179,17 @@ server.tool(
       content: [
         {
           type: "text",
-          text: `Nayi entry add ho gayi: ${name} - ${item}, ${pieces} pieces x Rs.${rate} = Rs.${total} (date: ${finalDate}, doc id: ${docRef.id})`,
+          text: `New entry added: ${name} - ${item}, ${pieces} pieces x Rs.${rate} = Rs.${total} (date: ${finalDate}, doc id: ${docRef.id})`,
         },
       ],
     };
   }
 );
 
-// 6. TOOL #5: Sab workers ka balance (total kaam - total paid)
+// 6. TOOL #5: All workers' balance (total work - total paid)
 server.tool(
   "get_balance",
-  "Sab workers ka balance nikalo (total kaam minus total paid amount)",
+  "Calculate all workers' balance (total work minus total paid amount)",
   {},
   async () => {
     const [entries, payments] = await Promise.all([loadEntries(), loadPayments()]);
@@ -211,14 +211,14 @@ server.tool(
     const lines = workers.map((w) => {
       const work = workByWorker.get(w) || 0;
       const paid = paidByWorker.get(w) || 0;
-      return `${w}: kaam Rs. ${work} - paid Rs. ${paid} = balance Rs. ${work - paid}`;
+      return `${w}: work Rs. ${work} - paid Rs. ${paid} = balance Rs. ${work - paid}`;
     });
 
     return { content: [{ type: "text", text: lines.join("\n") }] };
   }
 );
 
-// 7. Server ko chalao
+// 7. Run the server
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error("Ledger MCP server chal raha hai...");
+console.error("Ledger MCP server is running...");

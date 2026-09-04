@@ -267,7 +267,7 @@ const NAAT_MOOD_TRIGGERS = ["thak gaya", "kuch lagao"];
 // Any phrasing that names "naat" plus a play/start word, in either order/
 // wording ("play the naat", "please play naat", "ek naat suna do", ...).
 const NAAT_ACTION_WORDS = ["lagao", "laga do", "chala", "bajao", "baja do", "sunao", "suna do", "play", "start"];
-const NAAT_RESPONSE_TEXT = "Ji zaroor, lijiye shukriya aapki mehnat ka";
+const NAAT_RESPONSE_TEXT = "Sure, here you go";
 
 function matchesNaatTrigger(text: string): boolean {
   const t = text.toLowerCase();
